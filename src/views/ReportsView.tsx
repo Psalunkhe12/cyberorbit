@@ -1,47 +1,99 @@
 import React, { useState } from 'react';
-import { FileText, Download, Printer, Sparkles, ShieldCheck, CheckCircle } from 'lucide-react';
+import { FileText, Printer, Sparkles, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { AnomalyEvent } from '../types';
+import { SocDashboardMetrics, SocServiceHealth } from '../lib/socMetrics';
+import { TrafficAnalyticsResult } from '../lib/trafficAnalytics';
+import { authorizedFetch } from '../lib/apiClient';
 
-export const ReportsView: React.FC = () => {
-  const [reportDate] = useState('August 12, 2026');
+interface ReportsViewProps {
+  metrics?: SocDashboardMetrics;
+  anomalies?: AnomalyEvent[];
+  trafficAnalytics?: TrafficAnalyticsResult;
+  serviceHealth?: SocServiceHealth;
+}
+
+export const ReportsView: React.FC<ReportsViewProps> = ({
+  metrics,
+  anomalies = [],
+  trafficAnalytics,
+  serviceHealth,
+}) => {
+  const reportDate = new Date().toISOString().slice(0, 10);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [reportSummary, setReportSummary] = useState<string>(
-    'During the reporting period, CyberOrbit SOC Command successfully mitigated 24 threat vectors with a 92.4% automated containment rate. Peak throughput reached 1.84 Gbps with zero SLA downtime on critical edge API proxies.'
+  const [copilotError, setCopilotError] = useState<string | null>(null);
+  const [aiExecutiveBrief, setAiExecutiveBrief] = useState<string | null>(null);
+
+  const totalAlerts = anomalies.length;
+  const mitigatedAlerts = anomalies.filter(
+    (a) => a.status === 'MITIGATED' || a.status === 'CONFIRMED'
   );
+  const mitigationRate =
+    totalAlerts > 0 ? `${Math.round((mitigatedAlerts.length / totalAlerts) * 100)}%` : 'N/A';
+
+  const peakMbps = trafficAnalytics?.totals.peakThroughputMbps;
+  const throughputDisplay =
+    peakMbps !== null && peakMbps !== undefined
+      ? `${peakMbps.toFixed(2)} Mbps`
+      : metrics?.latestThroughputGbps !== null && metrics?.latestThroughputGbps !== undefined
+      ? `${(metrics.latestThroughputGbps * 1000).toFixed(2)} Mbps`
+      : 'No data';
+
+  const collectorStatus = serviceHealth?.collector ?? 'UNKNOWN';
+
+  const defaultSummary =
+    totalAlerts === 0 && !metrics?.totalPersistedEvents
+      ? 'No persisted alerts or network telemetry recorded in your current tenant workspace yet. Start your collector or ingest test traffic, then click Refresh Executive Insights for an AI-generated summary.'
+      : `Current tenant snapshot (${reportDate}): ${totalAlerts} loaded alerts (${mitigatedAlerts.length} confirmed/mitigated, ${metrics?.openAlertsCount ?? 0} open), peak observed throughput ${throughputDisplay}, collector status ${collectorStatus}.`;
 
   const handleGenerateReport = async () => {
     setIsGenerating(true);
+    setCopilotError(null);
     try {
-      const res = await fetch('/api/copilot', {
+      const res = await authorizedFetch('/api/copilot', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: 'Generate a executive summary paragraph for the CISO security report covering traffic throughput, mitigated SYN floods, and WAF rules.',
+          message:
+            'Generate a concise executive summary paragraph for the SOC security report using strictly the provided real tenant metrics.',
+          context: {
+            reportDate,
+            totalAlerts,
+            mitigatedCount: mitigatedAlerts.length,
+            openAlertsCount: metrics?.openAlertsCount ?? 0,
+            peakThroughput: throughputDisplay,
+            collectorStatus,
+            topAlerts: mitigatedAlerts.slice(0, 5).map((a) => ({
+              event: a.event,
+              severity: a.severity,
+              ip: a.ip,
+              asset: a.asset,
+              status: a.status,
+            })),
+          },
         }),
       });
-      const data = await res.json();
-      setReportSummary(data.reply || reportSummary);
-    } catch {
-      // keep current
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status} generating executive insights`);
+      }
+      setAiExecutiveBrief(data.reply || defaultSummary);
+    } catch (err: any) {
+      setCopilotError(err?.message || 'Unable to generate AI executive summary.');
     } finally {
       setIsGenerating(false);
     }
   };
 
-  const handlePrint = () => {
-    window.print();
-  };
-
   return (
     <div className="flex flex-col gap-5">
       {/* Top Controls Banner */}
-      <div className="bg-white rounded-[32px] p-6 border border-[#d4deda] shadow-sm flex flex-wrap justify-between items-center gap-4">
+      <div className="bg-white rounded-2xl p-6 border border-[#d4deda] shadow-xs flex flex-wrap justify-between items-center gap-4">
         <div>
           <h2 className="font-display text-lg font-extrabold text-[#253835] flex items-center gap-2 m-0">
             <FileText className="w-5 h-5 text-[#d49b28]" />
             <span>Executive Security Reports Suite</span>
           </h2>
           <p className="text-xs text-[#6c8582] mt-0.5 m-0">
-            Generate formal CISO compliance, threat summary, and SLA uptime reports.
+            Computed directly from persisted alerts, incidents, and traffic telemetry for your workspace.
           </p>
         </div>
 
@@ -55,8 +107,8 @@ export const ReportsView: React.FC = () => {
             <span>{isGenerating ? 'Generating...' : 'Refresh Executive Insights'}</span>
           </button>
           <button
-            onClick={handlePrint}
-            className="bg-[#d49b28] hover:bg-[#b8821a] text-white px-5 py-2.5 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-2 transition-colors shadow-md"
+            onClick={() => window.print()}
+            className="bg-[#d49b28] hover:bg-[#b8821a] text-white px-5 py-2.5 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-2 transition-colors shadow-xs"
           >
             <Printer className="w-4 h-4" />
             <span>Export Report / Print</span>
@@ -64,9 +116,15 @@ export const ReportsView: React.FC = () => {
         </div>
       </div>
 
+      {copilotError && (
+        <div className="bg-[#fde8e8] border border-[#f8b4b4] text-[#a61b1b] px-4 py-3 rounded-2xl text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{copilotError}</span>
+        </div>
+      )}
+
       {/* Printable Report Paper Layout */}
-      <div className="bg-white rounded-[32px] p-8 sm:p-12 border border-[#d4deda] shadow-sm max-w-4xl mx-auto w-full text-[#253835]">
-        {/* Report Header */}
+      <div className="bg-white rounded-2xl p-8 sm:p-10 border border-[#d4deda] shadow-xs max-w-4xl mx-auto w-full text-[#253835]">
         <div className="flex justify-between items-start border-b-2 border-[#334d4a] pb-6 mb-6">
           <div>
             <div className="font-display text-2xl font-extrabold text-[#334d4a] tracking-wider">
@@ -77,83 +135,93 @@ export const ReportsView: React.FC = () => {
             </small>
           </div>
           <div className="text-right">
-            <span className="text-xs font-bold text-[#6c8582] block">DATE GENERATED</span>
+            <span className="text-xs font-bold text-[#6c8582] block">DATE GENERATED (UTC)</span>
             <span className="font-mono-code text-sm font-bold text-[#253835]">{reportDate}</span>
           </div>
         </div>
 
-        {/* Executive Summary Section */}
+        {/* Executive Summary */}
         <div className="mb-8">
           <h3 className="font-display text-base font-bold text-[#334d4a] uppercase tracking-wide border-b border-[#d4deda] pb-2 mb-3">
-            1. Executive Summary & CISO Overview
+            1. Executive Summary
           </h3>
-          <p className="text-xs leading-relaxed text-[#253835] bg-[#f0f5f3] p-4 rounded-xl border border-[#d4deda]">
-            {reportSummary}
+          <p className="text-xs leading-relaxed text-[#253835] bg-[#f0f5f3] p-4 rounded-xl border border-[#d4deda] whitespace-pre-wrap">
+            {aiExecutiveBrief || defaultSummary}
           </p>
         </div>
 
-        {/* SLA Key Performance Indicators */}
+        {/* Real Operational Metrics */}
         <div className="mb-8">
           <h3 className="font-display text-base font-bold text-[#334d4a] uppercase tracking-wide border-b border-[#d4deda] pb-2 mb-4">
-            2. SLA & Operational Performance Metrics
+            2. Operational Security Metrics
           </h3>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
             <div className="p-4 bg-[#edf2f0] rounded-xl text-center">
               <span className="text-[10px] text-[#6c8582] font-bold uppercase block">
                 Peak Throughput
               </span>
-              <b className="font-display text-2xl text-[#334d4a]">1.84 Gbps</b>
+              <b className="font-display text-xl text-[#334d4a]">{throughputDisplay}</b>
             </div>
             <div className="p-4 bg-[#edf2f0] rounded-xl text-center">
               <span className="text-[10px] text-[#6c8582] font-bold uppercase block">
-                Total Mitigated IPs
+                Mitigated / Confirmed
               </span>
-              <b className="font-display text-2xl text-[#2d9d78]">24 IPs</b>
+              <b className="font-display text-xl text-[#2d9d78]">
+                {mitigatedAlerts.length} alerts
+              </b>
             </div>
             <div className="p-4 bg-[#edf2f0] rounded-xl text-center">
               <span className="text-[10px] text-[#6c8582] font-bold uppercase block">
-                Automation Rate
+                Triage Coverage
               </span>
-              <b className="font-display text-2xl text-[#d49b28]">92.4%</b>
+              <b className="font-display text-xl text-[#d49b28]">{mitigationRate}</b>
             </div>
             <div className="p-4 bg-[#edf2f0] rounded-xl text-center">
               <span className="text-[10px] text-[#6c8582] font-bold uppercase block">
-                Uptime SLA
+                Collector Status
               </span>
-              <b className="font-display text-2xl text-[#2d9d78]">100.0%</b>
+              <b className="font-display text-xl text-[#253835]">{collectorStatus}</b>
             </div>
           </div>
         </div>
 
-        {/* Incident Summary Audit Table */}
+        {/* Persisted Triaged Alerts Table */}
         <div>
           <h3 className="font-display text-base font-bold text-[#334d4a] uppercase tracking-wide border-b border-[#d4deda] pb-2 mb-3">
-            3. Key Resolved Threat Events
+            3. Confirmed &amp; Mitigated Threat Events
           </h3>
-          <table className="w-full text-xs border-collapse">
-            <thead>
-              <tr className="border-b border-[#d4deda]">
-                <th className="text-left py-2 text-[#6c8582] font-bold">EVENT</th>
-                <th className="text-left py-2 text-[#6c8582] font-bold">SOURCE IP</th>
-                <th className="text-left py-2 text-[#6c8582] font-bold">ASSET</th>
-                <th className="text-right py-2 text-[#6c8582] font-bold">OUTCOME</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr className="border-b border-[#edf2f0]">
-                <td className="py-2.5 font-bold">HTTP Flood Anomaly</td>
-                <td className="py-2.5 font-mono-code">185.220.101.42</td>
-                <td className="py-2.5 font-mono-code">edge-api-02</td>
-                <td className="py-2.5 text-right font-bold text-[#2d9d78]">Mitigated / WAF Blocked</td>
-              </tr>
-              <tr className="border-b border-[#edf2f0]">
-                <td className="py-2.5 font-bold">SYN Rate Threshold</td>
-                <td className="py-2.5 font-mono-code">45.155.205.91</td>
-                <td className="py-2.5 font-mono-code">gateway-01</td>
-                <td className="py-2.5 text-right font-bold text-[#2d9d78]">Rate Limited</td>
-              </tr>
-            </tbody>
-          </table>
+          {mitigatedAlerts.length === 0 ? (
+            <div className="py-8 px-4 text-center bg-[#f8faf9] rounded-xl border border-dashed border-[#c2d1cc]">
+              <ShieldCheck className="w-7 h-7 text-[#2d9d78] mx-auto mb-2 opacity-70" />
+              <p className="text-xs font-bold text-[#334d4a] m-0">
+                No Confirmed or Mitigated Alerts Recorded Yet
+              </p>
+              <p className="text-[11px] text-[#6c8582] mt-1 m-0">
+                Real triaged alerts from <code>public.alerts</code> will appear here once reviewed.
+              </p>
+            </div>
+          ) : (
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-[#d4deda]">
+                  <th className="text-left py-2 text-[#6c8582] font-bold">EVENT</th>
+                  <th className="text-left py-2 text-[#6c8582] font-bold">SOURCE IP</th>
+                  <th className="text-left py-2 text-[#6c8582] font-bold">ASSET</th>
+                  <th className="text-right py-2 text-[#6c8582] font-bold">STATUS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {mitigatedAlerts.slice(0, 15).map((item) => (
+                  <tr key={item.id} className="border-b border-[#edf2f0]">
+                    <td className="py-2.5 font-bold">{item.event}</td>
+                    <td className="py-2.5 font-mono-code">{item.ip}</td>
+                    <td className="py-2.5 font-mono-code">{item.asset}</td>
+                    <td className="py-2.5 text-right font-bold text-[#2d9d78]">{item.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
     </div>

@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { SecurityRule } from '../types';
 import { logAuditAction } from '../lib/auditLogger';
 import { useAuth } from '../context/AuthContext';
-import { SlidersHorizontal, Plus, Power, Terminal, Play, CheckCircle2, Shield } from 'lucide-react';
+import { SlidersHorizontal, Plus, Power, Terminal, Play, CheckCircle2, Shield, Lock } from 'lucide-react';
 
 interface RulesEngineViewProps {
   rules: SecurityRule[];
@@ -15,9 +15,9 @@ export const RulesEngineView: React.FC<RulesEngineViewProps> = ({
   onToggleRule,
   onAddRule,
 }) => {
-  const { profile } = useAuth();
+  const { profile, permissions, role } = useAuth();
   const [testPayload, setTestPayload] = useState("GET /search?q=1' OR '1'='1 HTTP/1.1");
-  const [testPattern, setTestPattern] = useState("(?i)(union\\s+select|select\\s+.*\\s+from|\\\'\\s*or\\s*\\\'1\\\'=\\\'1\\\')");
+  const [testPattern, setTestPattern] = useState("(union\\s+select|select\\s+.*\\s+from|'\\s*or\\s*'1'='1')");
   const [testResult, setTestResult] = useState<{ matched: boolean; matchText?: string } | null>(null);
 
   // Add rule modal state
@@ -29,7 +29,8 @@ export const RulesEngineView: React.FC<RulesEngineViewProps> = ({
 
   const handleTestRegex = () => {
     try {
-      const regex = new RegExp(testPattern, 'i');
+      const jsSafePattern = testPattern.replace(/^\(\?i\)/, '');
+      const regex = new RegExp(jsSafePattern, 'i');
       const match = testPayload.match(regex);
       if (match) {
         setTestResult({ matched: true, matchText: match[0] });
@@ -43,10 +44,16 @@ export const RulesEngineView: React.FC<RulesEngineViewProps> = ({
 
   const handleCreateRule = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!permissions.canManageSecurityRules) return;
     if (!newRuleName.trim() || !newRulePattern.trim()) return;
 
+    const generatedId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : '00000000-0000-4000-8000-' + Date.now().toString(16).padStart(12, '0');
+
     const rule: SecurityRule = {
-      id: `rule-${Date.now()}`,
+      id: generatedId,
       name: newRuleName.trim(),
       pattern: newRulePattern.trim(),
       action: newRuleAction,
@@ -54,7 +61,7 @@ export const RulesEngineView: React.FC<RulesEngineViewProps> = ({
       matchesCount: 0,
       priority: rules.length + 1,
       category: newRuleCategory,
-      lastTriggered: 'Just created',
+      lastTriggered: 'Never',
     };
 
     onAddRule(rule);
@@ -85,13 +92,20 @@ export const RulesEngineView: React.FC<RulesEngineViewProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={() => setIsAddOpen(true)}
-          className="bg-[#d49b28] hover:bg-[#b8821a] text-white px-5 py-2.5 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-2 transition-colors shadow-md"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Deploy New Rule</span>
-        </button>
+        {permissions.canManageSecurityRules ? (
+          <button
+            onClick={() => setIsAddOpen(true)}
+            className="bg-[#d49b28] hover:bg-[#b8821a] text-white px-5 py-2.5 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-2 transition-colors shadow-md"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Deploy New Rule</span>
+          </button>
+        ) : (
+          <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#f0f5f3] border border-[#d4deda] text-xs font-bold text-[#6c8582]">
+            <Lock className="w-3.5 h-3.5" />
+            <span>Rule Management Restricted ({role})</span>
+          </span>
+        )}
       </div>
 
       {/* Regex Pattern Tester Console */}
@@ -216,18 +230,9 @@ export const RulesEngineView: React.FC<RulesEngineViewProps> = ({
                   </td>
                   <td className="py-3.5 px-3 text-right">
                     <button
-                      onClick={() => {
-                        const newStatus = rule.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
-                        onToggleRule(rule.id);
-                        logAuditAction({
-                          user: profile?.email || 'ANALYST',
-                          action: 'RULE_UPDATED',
-                          entity: rule.id,
-                          old_value: { status: rule.status },
-                          new_value: { status: newStatus },
-                        });
-                      }}
-                      className={`px-3 py-1 rounded-full text-[11px] font-bold border-none cursor-pointer flex items-center gap-1.5 ml-auto transition-all ${
+                      disabled={!permissions.canManageSecurityRules}
+                      onClick={() => onToggleRule(rule.id)}
+                      className={`px-3 py-1 rounded-full text-[11px] font-bold border-none cursor-pointer flex items-center gap-1.5 ml-auto transition-all disabled:opacity-50 ${
                         rule.status === 'ACTIVE'
                           ? 'bg-[#2d9d78] text-white'
                           : 'bg-[#dce3e0] text-[#6c8582]'

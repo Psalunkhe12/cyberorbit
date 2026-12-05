@@ -2,7 +2,17 @@ import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
+import { createClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
+import {
+  AuthenticatedRequest,
+  createRateLimiter,
+  createSupabaseAuthMiddleware,
+  requireRole,
+  resolveIngestOwnerId,
+  retrieveSimilarSecurityCases,
+  stampTenantOwner,
+} from './src/lib/serverSecurity';
 
 dotenv.config();
 
@@ -26,10 +36,30 @@ async function startServer() {
     });
   }
 
+  // Initialize Supabase server client for JWT verification & pgvector RAG
+  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const supabaseKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  const supabaseServer =
+    supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
+
+  const requireApiAuth = process.env.REQUIRE_API_AUTH === 'true';
+  const apiRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120 });
+  const verifySupabaseJwt = createSupabaseAuthMiddleware({
+    supabaseClient: supabaseServer,
+    requireAuth: requireApiAuth,
+  });
+
+  app.use('/api', apiRateLimiter, verifySupabaseJwt);
+
   // --- API Routes ---
 
   // Orbit AI Copilot Chat Endpoint
-  app.post('/api/copilot', async (req, res) => {
+  app.post('/api/copilot', requireRole(['ADMIN', 'SOC_LEAD', 'ANALYST'], requireApiAuth), async (req, res) => {
     try {
       const { message, context, history } = req.body;
 
@@ -175,13 +205,70 @@ Provide a structured analysis including:
     }
   });
 
-  // Structured Alert AI Security Analysis Endpoint
-  app.post('/api/analyze-alert', async (req, res) => {
+  // Per-User Telemetry Ingestion Endpoint (accepts Bearer JWT or X-Collector-Token)
+  app.post('/api/ingest/telemetry', async (req: AuthenticatedRequest, res) => {
+    try {
+      const tokenHeader = req.headers['x-collector-token'];
+      const collectorToken = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
+
+      const ownerCheck = await resolveIngestOwnerId({
+        supabaseClient: supabaseServer,
+        actor: req.actor,
+        collectorToken,
+      });
+
+      if (ownerCheck.ok === false) {
+        return res.status(ownerCheck.status).json({ error: ownerCheck.error });
+      }
+
+      if (!supabaseServer) {
+        return res.status(503).json({ error: 'Supabase server client not configured.' });
+      }
+
+      const { alerts = [], network_events = [], traffic_metrics = [] } = req.body || {};
+      const counts = { alerts: 0, network_events: 0, traffic_metrics: 0 };
+
+      if (Array.isArray(alerts) && alerts.length > 0) {
+        const rows = stampTenantOwner(alerts.slice(0, 200), ownerCheck.ownerId);
+        const { error } = await supabaseServer.from('alerts').upsert(rows, { onConflict: 'id' });
+        if (error) throw error;
+        counts.alerts = rows.length;
+      }
+
+      if (Array.isArray(network_events) && network_events.length > 0) {
+        const rows = stampTenantOwner(network_events.slice(0, 500), ownerCheck.ownerId);
+        const { error } = await supabaseServer.from('network_events').upsert(rows, { onConflict: 'id' });
+        if (error) throw error;
+        counts.network_events = rows.length;
+      }
+
+      if (Array.isArray(traffic_metrics) && traffic_metrics.length > 0) {
+        const rows = stampTenantOwner(traffic_metrics.slice(0, 200), ownerCheck.ownerId);
+        const { error } = await supabaseServer.from('traffic_metrics').upsert(rows, { onConflict: 'id' });
+        if (error) throw error;
+        counts.traffic_metrics = rows.length;
+      }
+
+      return res.json({ ok: true, owner_id: ownerCheck.ownerId, ingested: counts });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Telemetry ingestion failed.' });
+    }
+  });
+
+  // Structured Alert AI Security Analysis Endpoint (with pgvector RAG enrichment)
+  app.post('/api/analyze-alert', requireRole(['ADMIN', 'SOC_LEAD', 'ANALYST'], requireApiAuth), async (req: AuthenticatedRequest, res) => {
     try {
       const { alert } = req.body;
       if (!alert) {
         return res.status(400).json({ error: 'Alert payload required.' });
       }
+
+      const similarCases = await retrieveSimilarSecurityCases({
+        ai,
+        supabaseClient: supabaseServer,
+        alert,
+        ownerId: req.actor?.userId ?? null,
+      });
 
       if (!ai) {
         // Structured fallback when Gemini API key is missing
@@ -201,12 +288,18 @@ Provide a structured analysis including:
             `Deploy WAF signature update to block payload pattern.`
           ],
           confidence: 0.88,
-          is_advisory_only: true
+          is_advisory_only: true,
+          similar_cases: similarCases,
         });
       }
 
+      const ragContextBlock =
+        similarCases.length > 0
+          ? `\nSimilar Historical Cases from pgvector RAG:\n${JSON.stringify(similarCases, null, 2)}`
+          : '';
+
       const prompt = `You are Gemini SOC Copilot. Perform a structured AI Security Analysis for this alert:
-${JSON.stringify(alert, null, 2)}
+${JSON.stringify(alert, null, 2)}${ragContextBlock}
 
 Respond strictly with a JSON object matching this schema:
 {
@@ -229,7 +322,7 @@ Respond strictly with a JSON object matching this schema:
 
       const text = response.text || '{}';
       const parsed = JSON.parse(text);
-      res.json(parsed);
+      res.json({ ...parsed, similar_cases: similarCases });
     } catch (err: any) {
       console.error('Error in /api/analyze-alert:', err);
       res.status(500).json({ error: err.message || 'Failed to generate AI Security Analysis.' });
@@ -372,7 +465,7 @@ Respond strictly with a JSON object matching this schema:
     res.json(newRecord);
   });
 
-  app.post('/api/response-actions/decide', (req, res) => {
+  app.post('/api/response-actions/decide', requireRole(['ADMIN', 'SOC_LEAD'], requireApiAuth), (req, res) => {
     const { action_id, decision, approved_by } = req.body;
     const record = memoryResponseActions.find((a) => a.id === action_id);
 
@@ -424,7 +517,7 @@ Respond strictly with a JSON object matching this schema:
   });
 
   // Execute Direct Simulated Response Action Endpoint (BLOCK_IP, UNBLOCK_IP, ISOLATE_HOST, MONITOR_HOST)
-  app.post('/api/response-actions/execute-simulated', (req, res) => {
+  app.post('/api/response-actions/execute-simulated', requireRole(['ADMIN', 'SOC_LEAD'], requireApiAuth), (req, res) => {
     const { action, target, reason, requested_by, approved_by, incident_id } = req.body;
     const actionUpper = String(action || 'BLOCK_IP').toUpperCase();
 

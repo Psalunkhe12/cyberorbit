@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { TopHeader } from './components/TopHeader';
 import { Toast } from './components/Toast';
@@ -21,6 +21,19 @@ import { useRealtimeAlerts } from './hooks/useRealtimeAlerts';
 import { useRealtimeNetworkEvents } from './hooks/useRealtimeNetworkEvents';
 import { useRealtimeRules } from './hooks/useRealtimeRules';
 import { useRealtimeThreatIntel } from './hooks/useRealtimeThreatIntel';
+import { RealtimeStatusBanner } from './components/RealtimeStatusBanner';
+import { supabase } from './lib/supabase';
+import { RealtimeConnectionState } from './lib/realtimeStream';
+import {
+  computeSocMetrics,
+  evaluateServiceHealth,
+} from './lib/socMetrics';
+import {
+  computeTrafficAnalytics,
+  getRangeStartIso,
+  TrafficTimeRange,
+  TrafficWindowAnchor,
+} from './lib/trafficAnalytics';
 
 import { OverviewView } from './views/OverviewView';
 import { IncidentsView } from './views/IncidentsView';
@@ -42,6 +55,9 @@ function CyberOrbitApp() {
     isProfileModalOpen,
     setIsProfileModalOpen,
     permissions,
+    role,
+    profile,
+    user,
   } = useAuth();
 
   // Operator Profile
@@ -51,6 +67,18 @@ function CyberOrbitApp() {
   // Simulation & Stream Control
   const [isSimulating, setIsSimulating] = useState(false);
   const [isLiveTraffic, setIsLiveTraffic] = useState(true);
+  const [trafficRange, setTrafficRange] = useState<TrafficTimeRange>('1h');
+  const [trafficAnchorMode, setTrafficAnchorMode] =
+    useState<TrafficWindowAnchor>('live');
+  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (activeTab !== 'overview') return;
+    const timer = setInterval(() => {
+      setClockNowMs(Date.now());
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [activeTab]);
 
   // Copilot Chat State
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
@@ -87,61 +115,179 @@ function CyberOrbitApp() {
     triggerToast(`${labels[tab]} loaded`);
   };
 
-  // Realtime Supabase Data Hooks
-  const { alerts: anomalies, setAlerts: setAnomalies } = useRealtimeAlerts();
-  const { networkEvents, trafficMetrics } = useRealtimeNetworkEvents();
-  const { rules, toggleRuleStatus, addRule } = useRealtimeRules();
-  const { primaryVector, isolateThreatVector } = useRealtimeThreatIntel();
+  // Realtime Supabase Data Hooks (scoped strictly to the active tab/data needed)
+  const alertsStream = useRealtimeAlerts({ pageSize: 50 });
+  const { alerts: anomalies, setAlerts: setAnomalies } = alertsStream;
 
-  // Dynamically derive metrics and chart telemetry from real database rows
-  const trafficData: TrafficPoint[] = trafficMetrics.length > 0
-    ? trafficMetrics.slice(0, 10).reverse().map((m) => {
-        const d = new Date(m.timestamp);
-        const timeStr = isNaN(d.getTime())
-          ? String(m.timestamp || '').slice(11, 16) || '00:00'
-          : `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
-        return {
-          time: timeStr,
-          throughputGbps: typeof m.throughput_mbps === 'number' ? parseFloat((m.throughput_mbps / 1000).toFixed(2)) : 0,
-          activeFlows: m.active_connections || 0,
-          threatRequests: m.threat_count || 0,
-          synPackets: m.inbound_packets || 0,
-        };
-      })
-    : [];
+  const querySinceIso = useMemo(
+    () =>
+      trafficAnchorMode === 'live'
+        ? getRangeStartIso(trafficRange, Date.now())
+        : undefined,
+    [trafficRange, trafficAnchorMode]
+  );
 
-  const throughput = trafficData.length > 0
-    ? trafficData[trafficData.length - 1].throughputGbps.toFixed(2)
-    : '0.00';
+  const metricsStream = useRealtimeNetworkEvents({
+    includeEvents: activeTab === 'overview',
+    includeMetrics: activeTab === 'overview',
+    eventsPageSize: trafficRange === '5m' ? 120 : 250,
+    metricsPageSize: 200,
+    filters: querySinceIso ? { sinceIso: querySinceIso } : undefined,
+    metricsFilters: querySinceIso ? { sinceIso: querySinceIso } : undefined,
+  });
+  const { networkEvents, trafficMetrics } = metricsStream;
 
-  const activeFlows = trafficData.length > 0
-    ? trafficData[trafficData.length - 1].activeFlows
-    : networkEvents.length;
+  const rulesStream = useRealtimeRules({
+    enabled: activeTab === 'rules',
+    pageSize: 100,
+  });
+  const { rules, toggleRuleStatus, addRule } = rulesStream;
 
-  const threatsCount = anomalies.filter((a) => a.status === 'UNREVIEWED' || a.status === 'CONFIRMED').length;
-  const mitigatedCount = anomalies.filter((a) => a.status === 'MITIGATED' || a.status === 'DISMISSED').length;
+  const threatStream = useRealtimeThreatIntel({
+    enabled: activeTab === 'overview',
+    pageSize: 20,
+  });
+  const { primaryVector, primaryVectorId, isolateThreatVector } = threatStream;
 
-  const threatVector: ThreatVector = primaryVector
+  const activeConnectionStates: RealtimeConnectionState[] = [
+    alertsStream.connectionState,
+    ...(activeTab === 'overview' ? [metricsStream.connectionState, threatStream.connectionState] : []),
+    ...(activeTab === 'rules' ? [rulesStream.connectionState] : []),
+  ];
+  const globalConnectionState: RealtimeConnectionState = activeConnectionStates.includes('offline')
+    ? 'offline'
+    : activeConnectionStates.includes('error')
+      ? 'error'
+      : activeConnectionStates.includes('reconnecting')
+        ? 'reconnecting'
+        : activeConnectionStates.includes('loading')
+          ? 'loading'
+          : activeConnectionStates.includes('stale')
+            ? 'stale'
+            : 'connected';
+  const globalIsStale =
+    alertsStream.stale ||
+    (activeTab === 'overview' && (metricsStream.stale || threatStream.stale)) ||
+    (activeTab === 'rules' && rulesStream.stale);
+  const globalError =
+    alertsStream.error ||
+    (activeTab === 'overview' ? metricsStream.error || threatStream.error : null) ||
+    (activeTab === 'rules' ? rulesStream.error : null);
+  const globalLastSynced =
+    alertsStream.lastSyncedAt || metricsStream.lastSyncedAt || threatStream.lastSyncedAt || rulesStream.lastSyncedAt;
+
+  const handleGlobalRetry = () => {
+    void alertsStream.reload();
+    if (activeTab === 'overview') {
+      void metricsStream.reload();
+      void threatStream.reload();
+    }
+    if (activeTab === 'rules') {
+      void rulesStream.reload();
+    }
+  };
+
+  // Derive deterministic traffic analytics, service health, and windowed SOC KPIs
+  const trafficAnalytics = useMemo(
+    () =>
+      computeTrafficAnalytics({
+        range: trafficRange,
+        trafficMetrics,
+        networkEvents,
+        alerts: anomalies,
+        anchorMode: trafficAnchorMode,
+        nowMs: clockNowMs,
+      }),
+    [
+      trafficRange,
+      trafficMetrics,
+      networkEvents,
+      anomalies,
+      trafficAnchorMode,
+      clockNowMs,
+    ]
+  );
+
+  const trafficData: TrafficPoint[] = useMemo(
+    () =>
+      trafficAnalytics.buckets
+        .filter((bucket) => bucket.hasData)
+        .map((bucket) => ({
+          time: bucket.label,
+          throughputGbps:
+            bucket.throughputMbps !== null
+              ? Number((bucket.throughputMbps / 1000).toFixed(4))
+              : 0,
+          activeFlows: bucket.flowCount ?? 0,
+          threatRequests: bucket.alertCount ?? 0,
+          synPackets: bucket.packetCount ?? 0,
+        })),
+    [trafficAnalytics]
+  );
+
+  const socMetrics = useMemo(
+    () =>
+      computeSocMetrics({
+        networkEvents,
+        totalPersistedEvents: metricsStream.eventsTotalCount,
+        trafficMetrics,
+        alerts: anomalies,
+        trafficSeries: trafficData,
+        rollingWindowSeconds: 60,
+        eventWindowMinutes: 15,
+        alertWindowMinutes: 60,
+        nowMs: clockNowMs,
+      }),
+    [
+      networkEvents,
+      metricsStream.eventsTotalCount,
+      trafficMetrics,
+      anomalies,
+      trafficData,
+      clockNowMs,
+    ]
+  );
+
+  const serviceHealth = useMemo(
+    () =>
+      evaluateServiceHealth({
+        connectionState: globalConnectionState,
+        error: globalError,
+        networkEvents,
+        trafficMetrics,
+        alerts: anomalies,
+        nowMs: clockNowMs,
+      }),
+    [
+      globalConnectionState,
+      globalError,
+      networkEvents,
+      trafficMetrics,
+      anomalies,
+      clockNowMs,
+    ]
+  );
+
+  const throughput =
+    socMetrics.latestThroughputGbps !== null
+      ? socMetrics.latestThroughputGbps.toFixed(3)
+      : '0.000';
+  const activeFlows = socMetrics.activeFlows ?? 0;
+  const threatsCount = socMetrics.openAlertsCount;
+  const mitigatedCount = socMetrics.mitigatedAlertsCount;
+
+  const threatVector: ThreatVector | null = primaryVector
     ? {
-        origin: primaryVector.origin,
-        target: primaryVector.target,
-        originCode: primaryVector.originCode,
-        targetCode: primaryVector.targetCode,
-        riskScore: primaryVector.riskScore,
-        riskLabel: primaryVector.riskLabel,
-        attackType: primaryVector.attackType,
-        isIsolated: primaryVector.isIsolated,
-      }
-    : {
-        origin: 'No Threat Origin',
-        target: 'Perimeter Secure',
-        originCode: 'OK',
-        targetCode: 'OK',
-        riskScore: 0,
-        riskLabel: 'Nominal 0/100',
-        attackType: 'Nominal Telemetry',
-        isIsolated: false,
-      };
+      origin: primaryVector.origin,
+      target: primaryVector.target,
+      originCode: primaryVector.originCode,
+      targetCode: primaryVector.targetCode,
+      riskScore: primaryVector.riskScore,
+      riskLabel: primaryVector.riskLabel,
+      attackType: primaryVector.attackType,
+      isIsolated: primaryVector.isIsolated,
+    }
+    : null;
 
   // Run Simulation Handler
   const handleRunSimulation = async () => {
@@ -156,29 +302,66 @@ function CyberOrbitApp() {
     try {
       const res = await fetch('/api/simulate-attack', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
       });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status} starting simulation`);
+      }
       const data = await res.json();
 
       if (data.anomaly) {
-        const date = new Date();
-        const timeStr = `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}:${date.getSeconds().toString().padStart(2, '0')}`;
+        const nowIso = new Date().toISOString();
+        const alertUuid =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : '00000000-0000-4000-8000-' + Date.now().toString(16).padStart(12, '0');
 
-        const newAnom: AnomalyEvent = {
-          id: `evt-${Date.now()}`,
-          severity: data.anomaly.severity || 'CRITICAL',
-          event: data.anomaly.event || 'Synthetic Attack Surge',
-          ip: data.anomaly.ip || '198.51.100.99',
-          asset: data.anomaly.asset || 'edge-api-02',
-          timestamp: timeStr,
-          status: 'UNREVIEWED',
-          confidence: data.anomaly.confidence || 95,
-          payloadSnippet: data.anomaly.payloadSnippet || 'GET /api/v2/products?query=DDoS HTTP/2',
-          geoOrigin: data.vector?.origin || 'Frankfurt, DE',
-          attackVector: data.scenarioName || 'Layer 7 Flood',
-        };
+        if (supabase && user) {
+          const { data: insertedRows, error: insertErr } = await supabase
+            .from('alerts')
+            .insert([
+              {
+                id: alertUuid,
+                owner_id: user.id,
+                severity: data.anomaly.severity || 'CRITICAL',
+                event: data.anomaly.event || 'Synthetic Attack Surge',
+                ip: data.anomaly.ip || '198.51.100.99',
+                asset: data.anomaly.asset || 'edge-api-02',
+                timestamp: nowIso,
+                detected_at: nowIso,
+                status: 'UNREVIEWED',
+                confidence: data.anomaly.confidence || 95,
+                payload_snippet:
+                  data.anomaly.payloadSnippet || 'GET /api/v2/products?query=DDoS HTTP/2',
+                geo_origin: data.vector?.origin || 'UNKNOWN',
+                attack_vector: data.scenarioName || 'Layer 7 Flood',
+                source: 'simulation',
+              },
+            ])
+            .select();
 
-        setAnomalies((prev) => [newAnom, ...prev]);
+          if (insertErr) {
+            throw insertErr;
+          }
+          if (insertedRows && insertedRows.length > 0) {
+            triggerToast('Simulated alert persisted to database');
+          }
+        } else {
+          const newAnom: AnomalyEvent = {
+            id: alertUuid,
+            severity: data.anomaly.severity || 'CRITICAL',
+            event: data.anomaly.event || 'Synthetic Attack Surge',
+            ip: data.anomaly.ip || '198.51.100.99',
+            asset: data.anomaly.asset || 'edge-api-02',
+            timestamp: nowIso,
+            status: 'UNREVIEWED',
+            confidence: data.anomaly.confidence || 95,
+            payloadSnippet: data.anomaly.payloadSnippet || 'GET /api/v2/products?query=DDoS HTTP/2',
+            geoOrigin: data.vector?.origin || 'UNKNOWN',
+            attackVector: data.scenarioName || 'Layer 7 Flood',
+          };
+          setAnomalies((prev) => [newAnom, ...prev]);
+        }
 
         setChatMessages((prev) => [
           ...prev,
@@ -186,44 +369,45 @@ function CyberOrbitApp() {
             id: `msg-${Date.now()}`,
             sender: 'bot',
             text: `[SIMULATION] Detected ${data.anomaly.event} from ${data.anomaly.ip}. Recommended mitigation: ${data.anomaly.mitigationRule}`,
-            timestamp: timeStr.slice(0, 5),
+            timestamp: nowIso.slice(11, 16),
           },
         ]);
       }
-    } catch {
-      triggerToast('Simulation data generated locally');
+    } catch (err: any) {
+      triggerToast(err?.message || 'Simulation failed');
     } finally {
       setIsSimulating(false);
     }
   };
 
   // Isolate Threat Vector Handler
-  const handleIsolateVector = () => {
+  const handleIsolateVector = async () => {
     if (!permissions.canApproveResponseActions) {
       triggerToast('Permission Denied: Only SOC_LEAD or ADMIN roles can isolate vectors.');
       return;
     }
 
-    isolateThreatVector();
-    triggerToast('Target threat vector isolated');
+    const res = await isolateThreatVector(primaryVectorId ?? undefined);
+    triggerToast(res.ok ? 'Target threat vector isolated' : res.error || 'Failed to isolate threat vector');
   };
 
   // Review & Confirm Anomaly
-  const handleReviewAnomaly = (id: string) => {
+  const handleReviewAnomaly = async (id: string) => {
     if (!permissions.canTriageAlerts) {
       triggerToast('Permission Denied: Read-Only VIEWER role cannot modify alert status.');
       return;
     }
 
-    setAnomalies((prev) =>
-      prev.map((a) => {
-        if (a.id === id) {
-          return { ...a, status: 'CONFIRMED' };
-        }
-        return a;
-      })
-    );
-    triggerToast('Alert confirmed');
+    const res = await alertsStream.transitionAlertStatus({
+      alertId: id,
+      newStatus: 'CONFIRMED',
+      actor: {
+        role,
+        email: profile?.email,
+        name: profile?.name,
+      },
+    });
+    triggerToast(res.ok ? 'Alert confirmed' : res.error || 'Failed to update alert status');
   };
 
   // Analyze Packet Payload with Gemini
@@ -312,42 +496,49 @@ function CyberOrbitApp() {
 
       setChatMessages((prev) => [...prev, botMsg]);
     } catch {
-      const fallbackMsg: ChatMessage = {
+      const errorMsg: ChatMessage = {
         id: `msg-bot-${Date.now()}`,
         sender: 'bot',
-        text: 'All edge proxies reporting normal state. SYN flood rate limiting active on gateway-01.',
+        text: 'Unable to reach Orbit AI Copilot API (/api/copilot). Check backend server connectivity.',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       };
-      setChatMessages((prev) => [...prev, fallbackMsg]);
+      setChatMessages((prev) => [...prev, errorMsg]);
     } finally {
       setIsCopilotLoading(false);
     }
   };
 
   // Security Rule Toggle & Add Handlers
-  const handleToggleRule = (id: string) => {
+  const handleToggleRule = async (id: string) => {
     if (!permissions.canManageSecurityRules) {
       triggerToast('Permission Denied: Only SOC_LEAD or ADMIN roles can modify firewall rules.');
       return;
     }
-    toggleRuleStatus(id);
-    triggerToast(`Toggled security rule status`);
+    const res = await toggleRuleStatus(id);
+    triggerToast(res.ok ? 'Toggled security rule status' : res.error || 'Failed to toggle rule');
   };
 
-  const handleAddRule = (newRule: Omit<SecurityRule, 'id' | 'matchesCount' | 'lastTriggered'>) => {
+  const handleAddRule = async (newRule: Omit<SecurityRule, 'id' | 'matchesCount' | 'lastTriggered'>) => {
     if (!permissions.canManageSecurityRules) {
       triggerToast('Permission Denied: Only SOC_LEAD or ADMIN roles can add new firewall rules.');
       return;
     }
 
+    const ruleUuid =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : '00000000-0000-4000-8000-' + Date.now().toString(16).padStart(12, '0');
+
     const created: SecurityRule = {
       ...newRule,
-      id: `rule-${Date.now()}`,
+      id: ruleUuid,
       matchesCount: 0,
       lastTriggered: 'Never',
     };
-    addRule(created);
-    triggerToast(`Created new security rule ${created.name}`);
+    const res = await addRule(created);
+    triggerToast(
+      res.ok ? `Created new security rule ${created.name}` : res.error || 'Failed to create rule'
+    );
   };
 
   const filteredAnomalies = anomalies.filter(
@@ -375,26 +566,60 @@ function CyberOrbitApp() {
           onSearchChange={setSearchQuery}
           onRunSimulation={handleRunSimulation}
           isSimulating={isSimulating}
+          connectionState={globalConnectionState}
+          isStale={globalIsStale}
         />
+
+        {(activeTab === 'overview' || activeTab === 'alerts' || activeTab === 'rules') && (
+          <div className="mb-4">
+            <RealtimeStatusBanner
+              connectionState={globalConnectionState}
+              error={globalError}
+              stale={globalIsStale}
+              lastSyncedAt={globalLastSynced}
+              onRetry={handleGlobalRetry}
+              sourceName="SOC Telemetry"
+            />
+          </div>
+        )}
 
         {/* Tab View Switching */}
         {activeTab === 'overview' && (
           <OverviewView
-            throughput={throughput}
-            activeFlows={activeFlows}
-            threatsCount={threatsCount}
-            mitigatedCount={mitigatedCount}
-            trafficData={trafficData}
-            isLive={isLiveTraffic}
+            metrics={socMetrics}
+            serviceHealth={serviceHealth}
+            trafficAnalytics={trafficAnalytics}
+            onTrafficRangeChange={setTrafficRange}
+            onTrafficAnchorChange={setTrafficAnchorMode}
+            isLive={isLiveTraffic && metricsStream.connected}
             onToggleLive={() => setIsLiveTraffic(!isLiveTraffic)}
+            trafficLoading={metricsStream.loading}
+            trafficConnectionState={metricsStream.connectionState}
+            trafficError={metricsStream.error}
+            trafficStale={metricsStream.stale}
+            networkEvents={networkEvents}
+            eventsLoading={metricsStream.loading}
+            eventsConnectionState={metricsStream.connectionState}
+            eventsError={metricsStream.error}
+            eventsStale={metricsStream.stale}
+            onViewAllTraffic={() => handleTabChange('traffic')}
             threatVector={threatVector}
             onIsolateVector={handleIsolateVector}
+            threatLoading={threatStream.loading}
+            threatConnectionState={threatStream.connectionState}
+            threatError={threatStream.error}
+            threatStale={threatStream.stale}
             anomalies={filteredAnomalies}
             onReviewAnomaly={handleReviewAnomaly}
             onAnalyzePayload={handleAnalyzePayload}
+            alertsLoading={alertsStream.loading}
+            alertsConnectionState={alertsStream.connectionState}
+            alertsError={alertsStream.error}
+            alertsStale={alertsStream.stale}
             chatMessages={chatMessages}
             onSendMessage={handleSendMessage}
             isCopilotLoading={isCopilotLoading}
+            overallConnectionState={globalConnectionState}
           />
         )}
 
@@ -423,7 +648,14 @@ function CyberOrbitApp() {
 
         {activeTab === 'replay' && <AttackReplayView />}
 
-        {activeTab === 'reports' && <ReportsView />}
+        {activeTab === 'reports' && (
+          <ReportsView
+            metrics={socMetrics}
+            anomalies={anomalies}
+            trafficAnalytics={trafficAnalytics}
+            serviceHealth={serviceHealth}
+          />
+        )}
       </main>
 
       {/* Login & Sign Up Modal */}

@@ -1,9 +1,34 @@
-import React from 'react';
-import { Activity, Radio, Play, Pause, Server, Shield, ArrowDownUp, ShieldCheck } from 'lucide-react';
+import React, { useState } from 'react';
+import { Activity, ShieldCheck, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useRealtimeNetworkEvents } from '../hooks/useRealtimeNetworkEvents';
+import { RealtimeStatusBadge, RealtimeStatusBanner } from '../components/RealtimeStatusBanner';
 
 export const LiveTrafficView: React.FC = () => {
-  const { networkEvents, loading, isLive, reload } = useRealtimeNetworkEvents();
+  const [page, setPage] = useState(1);
+  const [protocolFilter, setProtocolFilter] = useState('ALL');
+  const [searchTerm, setSearchTerm] = useState('');
+  const pageSize = 50;
+
+  const {
+    networkEvents,
+    loading,
+    connectionState,
+    error,
+    stale,
+    lastSyncedAt,
+    pendingNewEventsCount,
+    eventsHasMore,
+    reload,
+  } = useRealtimeNetworkEvents({
+    includeEvents: true,
+    includeMetrics: false,
+    eventsPage: page,
+    eventsPageSize: pageSize,
+    filters: {
+      protocol: protocolFilter,
+      search: searchTerm,
+    },
+  });
 
   return (
     <div className="flex flex-col gap-5">
@@ -19,34 +44,78 @@ export const LiveTrafficView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <span
-            className={`text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1.5 ${
-              isLive ? 'bg-[#e8f5e9] text-[#2d9d78]' : 'bg-[#fdf3e1] text-[#b8821a]'
-            }`}
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            type="text"
+            value={searchTerm}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setPage(1);
+            }}
+            placeholder="Filter IP or app..."
+            className="bg-[#f0f5f3] border border-[#d4deda] rounded-full px-3.5 py-1.5 text-xs text-[#253835] outline-none"
+          />
+
+          <select
+            value={protocolFilter}
+            onChange={(e) => {
+              setProtocolFilter(e.target.value);
+              setPage(1);
+            }}
+            className="bg-[#f0f5f3] border border-[#d4deda] rounded-full px-3 py-1.5 text-xs font-bold text-[#253835] outline-none cursor-pointer"
           >
-            <Radio className="w-3.5 h-3.5 animate-pulse" />
-            <span>{isLive ? 'REALTIME DB SUBSCRIBED' : 'POLLING / STATIC'}</span>
-          </span>
+            <option value="ALL">ALL PROTOCOLS</option>
+            <option value="TCP">TCP</option>
+            <option value="UDP">UDP</option>
+            <option value="ICMP">ICMP</option>
+          </select>
+
+          <RealtimeStatusBadge connectionState={connectionState} stale={stale} />
 
           <button
             onClick={reload}
-            className="bg-[#334d4a] hover:bg-[#253835] text-white px-5 py-2.5 rounded-full text-xs font-bold border-none cursor-pointer transition-all"
+            className="bg-[#334d4a] hover:bg-[#253835] text-white px-5 py-2 rounded-full text-xs font-bold border-none cursor-pointer transition-all"
           >
             Refresh Telemetry
           </button>
         </div>
       </div>
 
+      <RealtimeStatusBanner
+        connectionState={connectionState}
+        error={error}
+        stale={stale}
+        lastSyncedAt={lastSyncedAt}
+        pendingNewCount={pendingNewEventsCount}
+        onRetry={reload}
+        onJumpToLatest={() => setPage(1)}
+        sourceName="Network Events Stream"
+      />
+
       {/* Live Flow Stream Table */}
       <div className="bg-white rounded-[32px] p-6 border border-[#d4deda] shadow-sm">
         <div className="flex justify-between items-center mb-4">
           <div className="font-display text-base font-extrabold text-[#253835]">
-            Active Connection Sockets ({networkEvents.length})
+            Active Connection Sockets ({networkEvents.length}) · Page {page}
           </div>
-          <span className="text-xs text-[#6c8582] font-mono-code">
-            Directly queried from public.network_events
-          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={page <= 1}
+              className="px-3 py-1 rounded-full border border-[#d4deda] bg-white text-xs font-bold text-[#334d4a] disabled:opacity-40 cursor-pointer flex items-center gap-1"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Prev</span>
+            </button>
+            <button
+              onClick={() => setPage((p) => p + 1)}
+              disabled={!eventsHasMore}
+              className="px-3 py-1 rounded-full border border-[#d4deda] bg-white text-xs font-bold text-[#334d4a] disabled:opacity-40 cursor-pointer flex items-center gap-1"
+            >
+              <span>Next</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -57,9 +126,15 @@ export const LiveTrafficView: React.FC = () => {
           ) : networkEvents.length === 0 ? (
             <div className="py-12 px-4 text-center bg-[#f8faf9] rounded-2xl border border-dashed border-[#c2d1cc]">
               <ShieldCheck className="w-8 h-8 text-[#2d9d78] mx-auto mb-2 opacity-70" />
-              <p className="text-xs font-bold text-[#334d4a] m-0">No Network Events Recorded</p>
+              <p className="text-xs font-bold text-[#334d4a] m-0">
+                {connectionState === 'offline' || connectionState === 'error'
+                  ? 'Network Telemetry Unavailable'
+                  : 'No Network Events Recorded'}
+              </p>
               <p className="text-[11px] text-[#6c8582] mt-1 m-0">
-                The network_events database table is currently empty. Run Zeek/Suricata collectors or ingest packets to stream events.
+                {connectionState === 'offline' || connectionState === 'error'
+                  ? error || 'Unable to reach public.network_events in Supabase.'
+                  : 'Connected to Supabase. No matching rows in public.network_events for this page/filter.'}
               </p>
             </div>
           ) : (

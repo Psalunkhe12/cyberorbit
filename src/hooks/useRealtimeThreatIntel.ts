@@ -1,6 +1,8 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { ThreatVector } from '../types';
+import { classifySupabaseError, SupabaseClientLike } from '../lib/realtimeStream';
+import { useRealtimeController } from './useRealtimeController';
 
 export interface ThreatIndicatorRecord {
   id: string;
@@ -15,114 +17,137 @@ export interface ThreatIndicatorRecord {
   lastUpdated: string;
 }
 
-export function useRealtimeThreatIntel() {
-  const [indicators, setIndicators] = useState<ThreatIndicatorRecord[]>([]);
-  const [primaryVector, setPrimaryVector] = useState<ThreatVector | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+export interface UseRealtimeThreatIntelOptions {
+  enabled?: boolean;
+  page?: number;
+  pageSize?: number;
+  client?: SupabaseClientLike | null;
+}
 
-  const fetchThreatIntel = useCallback(async () => {
-    if (!supabase) {
-      setLoading(false);
-      return;
-    }
-
-    try {
-      setLoading(true);
-      setError(null);
-
-      const { data, error } = await supabase
-        .from('threat_indicators')
-        .select('*')
-        .order('risk_score', { ascending: false });
-
-      if (error) throw error;
-
-      if (data && data.length > 0) {
-        const normalized: ThreatIndicatorRecord[] = data.map((item: any) => ({
-          id: String(item.id),
-          origin: item.origin || 'Unknown Origin',
-          target: item.target || 'Unknown Target',
-          originCode: item.origin_code || 'XX',
-          targetCode: item.target_code || 'XX',
-          riskScore: item.risk_score || 50,
-          riskLabel: item.risk_label ? `${item.risk_label} ${item.risk_score}/100` : `Risk ${item.risk_score}/100`,
-          attackType: item.attack_type || 'Network Intrusion',
-          isIsolated: Boolean(item.is_isolated),
-          lastUpdated: item.last_updated || new Date().toISOString(),
-        }));
-
-        setIndicators(normalized);
-
-        const topItem = normalized[0];
-        setPrimaryVector({
-          origin: topItem.origin,
-          target: topItem.target,
-          originCode: topItem.originCode,
-          targetCode: topItem.targetCode,
-          riskScore: topItem.riskScore,
-          riskLabel: topItem.riskLabel,
-          attackType: topItem.attackType,
-          isIsolated: topItem.isIsolated,
-        });
-      } else {
-        setIndicators([]);
-        setPrimaryVector(null);
-      }
-    } catch (err: any) {
-      console.warn('[useRealtimeThreatIntel] Supabase fetch error:', err.message);
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const isolateThreatVector = async (id?: string) => {
-    if (primaryVector) {
-      setPrimaryVector((prev) => (prev ? { ...prev, isIsolated: true } : null));
-    }
-
-    if (supabase && id) {
-      try {
-        await supabase
-          .from('threat_indicators')
-          .update({ is_isolated: true, last_updated: new Date().toISOString() })
-          .eq('id', id);
-      } catch (err) {
-        console.warn('[useRealtimeThreatIntel] Supabase isolate error:', err);
-      }
-    }
+export function normalizeThreatIndicator(item: Record<string, any>): ThreatIndicatorRecord {
+  const score = typeof item.risk_score === 'number' ? item.risk_score : 50;
+  return {
+    id: String(item.id || ''),
+    origin: item.origin || 'Unknown Origin',
+    target: item.target || 'Unknown Target',
+    originCode: item.origin_code || 'XX',
+    targetCode: item.target_code || 'XX',
+    riskScore: score,
+    riskLabel: item.risk_label ? `${item.risk_label} ${score}/100` : `Risk ${score}/100`,
+    attackType: item.attack_type || 'Network Intrusion',
+    isIsolated: Boolean(item.is_isolated),
+    lastUpdated: item.last_updated || item.created_at || new Date(0).toISOString(),
   };
+}
 
-  useEffect(() => {
-    fetchThreatIntel();
+export function useRealtimeThreatIntel(options: UseRealtimeThreatIntelOptions = {}) {
+  const {
+    enabled = true,
+    page = 1,
+    pageSize = 50,
+    client = supabase,
+  } = options;
 
-    if (!supabase) return;
+  const [mutationError, setMutationError] = useState<string | null>(null);
 
-    const channel = supabase
-      .channel('realtime:threat_indicators')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'threat_indicators' },
-        () => {
-          fetchThreatIntel();
-        }
-      )
-      .subscribe();
+  const stream = useRealtimeController<ThreatIndicatorRecord>({
+    enabled,
+    client,
+    table: 'threat_indicators',
+    orderBy: 'risk_score',
+    resyncColumn: 'last_updated',
+    ascending: false,
+    page,
+    pageSize,
+    events: ['INSERT', 'UPDATE'],
+    normalize: normalizeThreatIndicator,
+    getId: (item) => item.id,
+    channelPrefix: 'realtime:threat_indicators',
+  });
 
-    return () => {
-      if (supabase && channel) {
-        supabase.removeChannel(channel);
-      }
+  const topIndicator = stream.items[0] || null;
+
+  const primaryVector: ThreatVector | null = useMemo(() => {
+    if (!topIndicator) return null;
+    return {
+      origin: topIndicator.origin,
+      target: topIndicator.target,
+      originCode: topIndicator.originCode,
+      targetCode: topIndicator.targetCode,
+      riskScore: topIndicator.riskScore,
+      riskLabel: topIndicator.riskLabel,
+      attackType: topIndicator.attackType,
+      isIsolated: topIndicator.isIsolated,
     };
-  }, [fetchThreatIntel]);
+  }, [topIndicator]);
+
+  const isolateThreatVector = useCallback(
+    async (id?: string): Promise<{ ok: boolean; error?: string }> => {
+      const targetId = id || topIndicator?.id;
+      if (!targetId) {
+        const msg = 'No active threat indicator ID available to isolate.';
+        setMutationError(msg);
+        return { ok: false, error: msg };
+      }
+
+      const previous = stream.items;
+      const nowIso = new Date().toISOString();
+      setMutationError(null);
+
+      stream.applyLocalMutation((prev) =>
+        prev.map((item) =>
+          item.id === targetId ? { ...item, isIsolated: true, lastUpdated: nowIso } : item
+        )
+      );
+
+      if (!client) {
+        const msg = 'Cannot isolate threat vector while Supabase client is offline.';
+        stream.applyLocalMutation(() => previous);
+        setMutationError(msg);
+        return { ok: false, error: msg };
+      }
+
+      try {
+        const { data, error } = await client
+          .from('threat_indicators')
+          .update({ is_isolated: true, last_updated: nowIso })
+          .eq('id', targetId)
+          .select();
+
+        if (error) throw error;
+        if (!data || data.length === 0) {
+          throw new Error('Threat isolation blocked by Row Level Security or record not found.');
+        }
+
+        const updated = normalizeThreatIndicator(data[0]);
+        stream.applyLocalMutation((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item))
+        );
+        return { ok: true };
+      } catch (err) {
+        const classified = classifySupabaseError(err);
+        stream.applyLocalMutation(() => previous);
+        setMutationError(classified.message);
+        return { ok: false, error: classified.message };
+      }
+    },
+    [client, topIndicator?.id, stream.items, stream.applyLocalMutation]
+  );
 
   return {
-    indicators,
+    indicators: stream.items,
     primaryVector,
-    loading,
-    error,
+    primaryVectorId: topIndicator?.id ?? null,
+    loading: stream.loading,
+    connected: stream.connected,
+    reconnecting: stream.reconnecting,
+    offline: stream.offline,
+    stale: stream.stale,
+    error: mutationError || stream.error,
+    connectionState: stream.connectionState,
+    isLive: stream.isLive,
+    lastSyncedAt: stream.lastSyncedAt,
     isolateThreatVector,
-    reload: fetchThreatIntel,
+    reload: stream.reload,
   };
 }

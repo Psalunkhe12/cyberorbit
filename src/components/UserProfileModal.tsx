@@ -1,16 +1,13 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useAuth, UserRole } from '../context/AuthContext';
+import { supabase } from '../lib/supabase';
 import {
   X,
-  User,
-  ShieldCheck,
   LogOut,
   CheckCircle2,
   XCircle,
   Key,
-  Lock,
-  Sparkles,
-  ShieldAlert,
+  Copy,
 } from 'lucide-react';
 
 interface UserProfileModalProps {
@@ -20,6 +17,53 @@ interface UserProfileModalProps {
 
 export const UserProfileModal: React.FC<UserProfileModalProps> = ({ onClose, onTriggerToast }) => {
   const { profile, role, permissions, logout, switchRole, user } = useAuth();
+  const [generatedToken, setGeneratedToken] = useState<string | null>(null);
+  const [tokenBusy, setTokenBusy] = useState(false);
+  const [tokenError, setTokenError] = useState<string | null>(null);
+
+  const handleGenerateCollectorToken = async () => {
+    if (!supabase || !user) {
+      setTokenError('Sign in with Supabase Auth to generate a personal collector token.');
+      return;
+    }
+
+    setTokenBusy(true);
+    setTokenError(null);
+    try {
+      const randomBytes = new Uint8Array(24);
+      crypto.getRandomValues(randomBytes);
+      const rawHex = Array.from(randomBytes)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      const rawToken = `cyb_${rawHex}`;
+
+      const digestBuf = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(rawToken)
+      );
+      const tokenHash = Array.from(new Uint8Array(digestBuf))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+
+      const { error } = await supabase.from('collector_tokens').insert([
+        {
+          owner_id: user.id,
+          label: `Sensor (${new Date().toISOString().slice(0, 10)})`,
+          token_hash: tokenHash,
+          token_prefix: rawToken.slice(0, 12),
+          is_active: true,
+        },
+      ]);
+
+      if (error) throw error;
+      setGeneratedToken(rawToken);
+      onTriggerToast('Personal collector token created. Copy it now — it will not be shown again.');
+    } catch (err: any) {
+      setTokenError(err?.message || 'Failed to create collector token.');
+    } finally {
+      setTokenBusy(false);
+    }
+  };
 
   const handleLogout = async () => {
     await logout();
@@ -163,6 +207,55 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ onClose, onT
               )}
             </div>
           </div>
+        </div>
+
+        {/* Personal Real-Time Collector Token (Multi-Tenant Isolation) */}
+        <div className="bg-[#f8faf9] p-4 rounded-2xl border border-[#d4deda] mb-5">
+          <div className="flex justify-between items-center gap-2 mb-2">
+            <span className="text-[10px] font-extrabold text-[#334d4a] uppercase tracking-wider flex items-center gap-1.5">
+              <Key className="w-3.5 h-3.5 text-[#d49b28]" />
+              Personal Real-Time Collector Token
+            </span>
+            <button
+              onClick={handleGenerateCollectorToken}
+              disabled={!user || tokenBusy}
+              className="px-3 py-1 rounded-full bg-[#334d4a] text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-40"
+            >
+              {tokenBusy ? 'Generating...' : 'Generate Token'}
+            </button>
+          </div>
+          {!user ? (
+            <p className="text-[11px] text-[#6c8582] m-0">
+              Sign in with Supabase Auth to isolate real-time telemetry to your own account and generate a sensor token.
+            </p>
+          ) : (
+            <div className="space-y-2 text-[11px]">
+              <p className="text-[#6c8582] m-0 font-mono-code break-all">
+                Tenant Owner ID: <b className="text-[#253835]">{user.id}</b>
+              </p>
+              {tokenError && <p className="text-[#d94b4b] font-semibold m-0">{tokenError}</p>}
+              {generatedToken && (
+                <div className="bg-[#253835] text-[#86efac] p-2.5 rounded-xl font-mono-code text-[10px] space-y-1.5">
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="break-all">{generatedToken}</span>
+                    <button
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(generatedToken);
+                        onTriggerToast('Collector token copied');
+                      }}
+                      className="text-white/80 hover:text-white bg-white/10 p-1 rounded border-none cursor-pointer shrink-0"
+                      title="Copy token"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <div className="text-white/75 break-all">
+                    CYBERORBIT_INGEST_URL=http://localhost:3000/api/ingest/telemetry CYBERORBIT_COLLECTOR_TOKEN={generatedToken} python -m backend.collector.suricata_collector --watch
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Footer Actions */}

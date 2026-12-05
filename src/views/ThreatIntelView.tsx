@@ -1,31 +1,79 @@
 import React, { useState } from 'react';
-import { Search, ShieldAlert, Globe, Database, Download, AlertTriangle, CheckCircle, ShieldCheck } from 'lucide-react';
+import { Search, ShieldAlert, Database, Download, ShieldCheck } from 'lucide-react';
 import { useRealtimeThreatIntel } from '../hooks/useRealtimeThreatIntel';
+import { RealtimeStatusBadge, RealtimeStatusBanner } from '../components/RealtimeStatusBanner';
 
 export const ThreatIntelView: React.FC = () => {
-  const { indicators, primaryVector, loading, isolateThreatVector } = useRealtimeThreatIntel();
+  const {
+    indicators,
+    loading,
+    connectionState,
+    error,
+    stale,
+    lastSyncedAt,
+    reload,
+  } = useRealtimeThreatIntel({ pageSize: 50 });
   const [searchIp, setSearchIp] = useState('');
+  const [searchMessage, setSearchMessage] = useState<string | null>(null);
   const [selectedRecord, setSelectedRecord] = useState<any>(null);
 
   const activeRecord = selectedRecord || (indicators.length > 0 ? indicators[0] : null);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!searchIp.trim()) return;
-    const found = indicators.find((t) => t.origin.includes(searchIp.trim()) || t.target.includes(searchIp.trim()));
+    const q = searchIp.trim().toLowerCase();
+    if (!q) {
+      setSearchMessage(null);
+      return;
+    }
+    const found = indicators.find(
+      (t) =>
+        t.origin.toLowerCase().includes(q) ||
+        t.target.toLowerCase().includes(q) ||
+        t.attackType.toLowerCase().includes(q)
+    );
     if (found) {
       setSelectedRecord(found);
+      setSearchMessage(null);
+    } else {
+      setSearchMessage(`No threat indicator matching "${searchIp.trim()}" in loaded records.`);
     }
+  };
+
+  const handleExportStix = () => {
+    const bundle = {
+      type: 'bundle',
+      id: `bundle--${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
+      spec_version: '2.1',
+      objects: indicators.map((ind) => ({
+        type: 'indicator',
+        id: `indicator--${ind.id}`,
+        name: `${ind.origin} -> ${ind.target}`,
+        description: ind.attackType,
+        confidence: ind.riskScore,
+        valid_from: ind.lastUpdated,
+      })),
+    };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `cyberorbit-stix-indicators-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
     <div className="flex flex-col gap-5">
       {/* Search Input Banner */}
       <div className="bg-white rounded-[32px] p-6 border border-[#d4deda] shadow-sm">
-        <h2 className="font-display text-lg font-extrabold text-[#253835] mb-1 flex items-center gap-2 m-0">
-          <ShieldAlert className="w-5 h-5 text-[#d49b28]" />
-          <span>Threat Intelligence & IP Reputation Vault</span>
-        </h2>
+        <div className="flex flex-wrap justify-between items-start gap-3 mb-1">
+          <h2 className="font-display text-lg font-extrabold text-[#253835] flex items-center gap-2 m-0">
+            <ShieldAlert className="w-5 h-5 text-[#d49b28]" />
+            <span>Threat Intelligence & IP Reputation Vault</span>
+          </h2>
+          <RealtimeStatusBadge connectionState={connectionState} stale={stale} />
+        </div>
         <p className="text-xs text-[#6c8582] mb-4 mt-1">
           Query internal threat_indicators database table for high-risk IPs, domains, and attack vectors.
         </p>
@@ -48,7 +96,19 @@ export const ThreatIntelView: React.FC = () => {
             Lookup IP
           </button>
         </form>
+        {searchMessage && (
+          <p className="text-xs font-semibold text-[#8a5d0b] mt-2 mb-0">{searchMessage}</p>
+        )}
       </div>
+
+      <RealtimeStatusBanner
+        connectionState={connectionState}
+        error={error}
+        stale={stale}
+        lastSyncedAt={lastSyncedAt}
+        onRetry={reload}
+        sourceName="Threat Indicators Stream"
+      />
 
       {/* Lookup Detail Card */}
       {activeRecord ? (
@@ -110,8 +170,9 @@ export const ThreatIntelView: React.FC = () => {
             <span>Active Indicators of Compromise ({indicators.length})</span>
           </div>
           <button
-            onClick={() => alert('Exporting IOC database...')}
-            className="bg-[#dce3e0] hover:bg-[#c2ceca] text-[#253835] px-4 py-2 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-1.5 transition-colors"
+            onClick={handleExportStix}
+            disabled={indicators.length === 0}
+            className="bg-[#dce3e0] hover:bg-[#c2ceca] text-[#253835] px-4 py-2 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-1.5 transition-colors disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export STIX 2.1</span>
@@ -126,9 +187,15 @@ export const ThreatIntelView: React.FC = () => {
           ) : indicators.length === 0 ? (
             <div className="py-12 px-4 text-center bg-[#f8faf9] rounded-2xl border border-dashed border-[#c2d1cc]">
               <ShieldCheck className="w-8 h-8 text-[#2d9d78] mx-auto mb-2 opacity-70" />
-              <p className="text-xs font-bold text-[#334d4a] m-0">No Threat Indicators Found</p>
+              <p className="text-xs font-bold text-[#334d4a] m-0">
+                {connectionState === 'offline' || connectionState === 'error'
+                  ? 'Threat Intelligence Unavailable'
+                  : 'No Threat Indicators Found'}
+              </p>
               <p className="text-[11px] text-[#6c8582] mt-1 m-0">
-                The threat_indicators database table contains no records. Threat intelligence matcher is active.
+                {connectionState === 'offline' || connectionState === 'error'
+                  ? error || 'Unable to query public.threat_indicators from Supabase.'
+                  : 'Connected to Supabase. The threat_indicators table currently contains 0 records.'}
               </p>
             </div>
           ) : (

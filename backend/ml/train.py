@@ -2,7 +2,7 @@ import os
 import random
 import json
 from pathlib import Path
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 from backend.config.settings import settings
 from backend.ml.features import FEATURE_NAMES
 

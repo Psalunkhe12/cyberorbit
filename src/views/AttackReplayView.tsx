@@ -1,11 +1,46 @@
 import React, { useState } from 'react';
-import { RotateCcw, ShieldCheck, Zap, Server, Globe, ShieldAlert, AlertTriangle } from 'lucide-react';
+import { RotateCcw, ShieldCheck, Zap, Server, Globe } from 'lucide-react';
 import { useRealtimeIncidents } from '../hooks/useRealtimeIncidents';
 import { useRealtimeAlerts } from '../hooks/useRealtimeAlerts';
+import { RealtimeStatusBadge, RealtimeStatusBanner } from '../components/RealtimeStatusBanner';
 
 export const AttackReplayView: React.FC = () => {
-  const { incidents, loading: incidentsLoading } = useRealtimeIncidents();
-  const { alerts, loading: alertsLoading } = useRealtimeAlerts();
+  const {
+    incidents,
+    loading: incidentsLoading,
+    connectionState: incState,
+    error: incError,
+    stale: incStale,
+    lastSyncedAt: incSynced,
+    reload: reloadIncidents,
+  } = useRealtimeIncidents({ includeNotifications: false, pageSize: 20 });
+  const {
+    alerts,
+    loading: alertsLoading,
+    connectionState: alertState,
+    error: alertError,
+    stale: alertStale,
+    reload: reloadAlerts,
+  } = useRealtimeAlerts({ pageSize: 20 });
+
+  const combinedState =
+    incState === 'offline' || alertState === 'offline'
+      ? 'offline'
+      : incState === 'error' || alertState === 'error'
+      ? 'error'
+      : incState === 'reconnecting' || alertState === 'reconnecting'
+      ? 'reconnecting'
+      : incState === 'loading' || alertState === 'loading'
+      ? 'loading'
+      : incState === 'stale' || alertState === 'stale'
+      ? 'stale'
+      : 'connected';
+  const combinedError = incError || alertError;
+  const combinedStale = incStale || alertStale;
+  const handleRetry = () => {
+    void reloadIncidents();
+    void reloadAlerts();
+  };
   
   const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
   const [timelineSec, setTimelineSec] = useState(30);
@@ -22,28 +57,43 @@ export const AttackReplayView: React.FC = () => {
     );
   }
 
-  // Empty state when no incidents or alerts exist
+  // Empty / Offline / Error state when no incidents or alerts exist
   if (!activeIncident && alerts.length === 0) {
     return (
       <div className="flex flex-col gap-5">
-        <div className="bg-white rounded-[32px] p-6 border border-[#d4deda] shadow-sm">
-          <h2 className="font-display text-lg font-extrabold text-[#253835] mb-1 flex items-center gap-2 m-0">
-            <RotateCcw className="w-5 h-5 text-[#d49b28]" />
-            <span>Incident Forensics & Attack Sequence Replay</span>
-          </h2>
-          <p className="text-xs text-[#6c8582] m-0 mt-1">
-            Scrub through historical attack telemetry to analyze vector propagation and response timelines.
-          </p>
+        <div className="bg-white rounded-[32px] p-6 border border-[#d4deda] shadow-sm flex flex-wrap justify-between items-center gap-4">
+          <div>
+            <h2 className="font-display text-lg font-extrabold text-[#253835] mb-1 flex items-center gap-2 m-0">
+              <RotateCcw className="w-5 h-5 text-[#d49b28]" />
+              <span>Incident Forensics & Attack Sequence Replay</span>
+            </h2>
+            <p className="text-xs text-[#6c8582] m-0 mt-1">
+              Scrub through historical attack telemetry to analyze vector propagation and response timelines.
+            </p>
+          </div>
+          <RealtimeStatusBadge connectionState={combinedState} stale={combinedStale} />
         </div>
+
+        <RealtimeStatusBanner
+          connectionState={combinedState}
+          error={combinedError}
+          stale={combinedStale}
+          lastSyncedAt={incSynced}
+          onRetry={handleRetry}
+          sourceName="Forensics Telemetry"
+        />
 
         <div className="bg-white rounded-[32px] p-12 border border-[#d4deda] shadow-sm text-center">
           <ShieldCheck className="w-12 h-12 text-[#2d9d78] mx-auto mb-3 opacity-80" />
           <h3 className="font-display text-lg font-bold text-[#253835] mb-1">
-            No Security Incidents Available for Replay
+            {combinedState === 'offline' || combinedState === 'error'
+              ? 'Forensics Telemetry Unavailable'
+              : 'No Security Incidents Available for Replay'}
           </h3>
           <p className="text-xs text-[#6c8582] max-w-md mx-auto m-0">
-            The database currently contains no active or recorded security incidents.
-            Attack sequence replay will become available automatically when network telemetry triggers an incident.
+            {combinedState === 'offline' || combinedState === 'error'
+              ? combinedError || 'Unable to query incidents or alerts from Supabase.'
+              : 'The database currently contains no active or recorded security incidents. Attack sequence replay will become available automatically when network telemetry triggers an incident.'}
           </p>
         </div>
       </div>

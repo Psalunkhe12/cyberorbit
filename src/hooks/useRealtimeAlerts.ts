@@ -1,123 +1,240 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { supabase } from '../lib/supabase';
-import { AnomalyEvent } from '../types';
-import { INITIAL_ANOMALIES } from '../data/mockData';
+import {
+  AlertStatusType,
+  AnomalyEvent,
+  SeverityLevel,
+} from '../types';
+import { SupabaseClientLike } from '../lib/realtimeStream';
+import { useRealtimeController } from './useRealtimeController';
+import {
+  AlertActorContext,
+  AlertTransitionResult,
+  createAlertNote,
+  executeAlertStatusTransition,
+  normalizeAlertRow,
+} from '../lib/alertWorkflow';
+
+export interface AlertsFilter {
+  severity?: SeverityLevel | 'ALL';
+  status?: AnomalyEvent['status'] | 'ALL';
+  search?: string;
+}
+
+export interface UseRealtimeAlertsOptions {
+  enabled?: boolean;
+  page?: number;
+  pageSize?: number;
+  filters?: AlertsFilter;
+  client?: SupabaseClientLike | null;
+}
 
 /**
  * Normalizes raw Supabase database row to AnomalyEvent TypeScript model.
  */
-function normalizeAlertRecord(row: any): AnomalyEvent {
-  const rawStatus = String(row.status || 'UNREVIEWED').toUpperCase();
-  let status: AnomalyEvent['status'] = 'UNREVIEWED';
-
-  if (rawStatus === 'ACKNOWLEDGED' || rawStatus === 'INVESTIGATING' || rawStatus === 'CONFIRMED') {
-    status = 'CONFIRMED';
-  } else if (rawStatus === 'CONTAINED' || rawStatus === 'RESOLVED' || rawStatus === 'MITIGATED') {
-    status = 'MITIGATED';
-  } else if (rawStatus === 'FALSE_POSITIVE' || rawStatus === 'DISMISSED') {
-    status = 'DISMISSED';
-  } else {
-    status = 'UNREVIEWED';
-  }
-
-  return {
-    id: String(row.id || `evt-${Date.now()}`),
-    severity: row.severity || 'MEDIUM',
-    event: row.event || 'Security Anomaly',
-    ip: row.ip || row.source_ip || '0.0.0.0',
-    asset: row.asset || row.target_asset || 'unknown-asset',
-    timestamp: row.timestamp || row.detected_at || new Date().toISOString(),
-    status,
-    confidence: typeof row.confidence === 'number' ? row.confidence : 80,
-    payloadSnippet: row.payload_snippet || row.payloadSnippet || 'N/A',
-    geoOrigin: row.geo_origin || row.geoOrigin || 'UNKNOWN',
-    cveId: row.cve_id || row.cveId,
-    attackVector: row.attack_vector || row.attackVector || 'Network Intrusion',
-  };
+export function normalizeAlertRecord(row: Record<string, any>): AnomalyEvent {
+  return normalizeAlertRow(row);
 }
 
-export function useRealtimeAlerts(initialFallback: AnomalyEvent[] = []) {
-  const [alerts, setAlerts] = useState<AnomalyEvent[]>(initialFallback);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [isLive, setIsLive] = useState(false);
+function matchesAlertFilter(item: AnomalyEvent, filters?: AlertsFilter): boolean {
+  if (!filters) return true;
+  if (filters.severity && filters.severity !== 'ALL' && item.severity !== filters.severity) {
+    return false;
+  }
+  if (filters.status && filters.status !== 'ALL' && item.status !== filters.status) {
+    return false;
+  }
+  if (filters.search && filters.search.trim()) {
+    const q = filters.search.trim().toLowerCase();
+    const matchesText =
+      item.event.toLowerCase().includes(q) ||
+      item.ip.toLowerCase().includes(q) ||
+      (item.destIp || '').toLowerCase().includes(q) ||
+      item.asset.toLowerCase().includes(q) ||
+      (item.ruleId || '').toLowerCase().includes(q) ||
+      (item.ruleName || '').toLowerCase().includes(q) ||
+      (item.attackVector || '').toLowerCase().includes(q);
+    if (!matchesText) return false;
+  }
+  return true;
+}
 
-  const fetchAlerts = useCallback(async () => {
-    if (!supabase) {
-      setLoading(false);
-      return;
+function applyAlertQueryFilters(query: any, filters?: AlertsFilter): any {
+  if (!filters) return query;
+  let q = query;
+  if (filters.severity && filters.severity !== 'ALL') {
+    q = q.eq('severity', filters.severity);
+  }
+  if (filters.status && filters.status !== 'ALL') {
+    q = q.eq('status', filters.status);
+  }
+  if (filters.search && filters.search.trim()) {
+    const term = filters.search.trim().replace(/[,%()]/g, '');
+    if (term) {
+      q = q.or(
+        `event.ilike.%${term}%,ip.ilike.%${term}%,dest_ip.ilike.%${term}%,asset.ilike.%${term}%,attack_vector.ilike.%${term}%`
+      );
     }
-    try {
-      setLoading(true);
-      setError(null);
-      let queryRes = await supabase
-        .from('alerts')
-        .select('*')
-        .order('detected_at', { ascending: false });
+  }
+  return q;
+}
 
-      if (queryRes.error) {
-        // Fallback to default select if detected_at ordering fails
-        queryRes = await supabase.from('alerts').select('*');
-      }
+export function useRealtimeAlerts(options: UseRealtimeAlertsOptions = {}) {
+  const {
+    enabled = true,
+    page = 1,
+    pageSize = 50,
+    filters,
+    client = supabase,
+  } = options;
 
-      if (queryRes.error) throw queryRes.error;
+  const [mutationError, setMutationError] = useState<string | null>(null);
+  const [updatingAlertId, setUpdatingAlertId] = useState<string | null>(null);
 
-      if (queryRes.data) {
-        const normalized = queryRes.data.map(normalizeAlertRecord);
-        setAlerts(normalized);
-      }
-    } catch (err: any) {
-      console.warn('[useRealtimeAlerts] Fetching from Supabase failed:', err.message);
-      setError(err.message || 'Failed to fetch alerts');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const normalizedFilters = useMemo(
+    () => ({
+      severity: filters?.severity ?? 'ALL',
+      status: filters?.status ?? 'ALL',
+      search: filters?.search ?? '',
+    }),
+    [filters?.severity, filters?.status, filters?.search]
+  );
 
-  useEffect(() => {
-    fetchAlerts();
+  const stream = useRealtimeController<AnomalyEvent, AlertsFilter>({
+    enabled,
+    client,
+    table: 'alerts',
+    orderBy: 'detected_at',
+    resyncColumn: 'detected_at',
+    ascending: false,
+    page,
+    pageSize,
+    events: ['INSERT', 'UPDATE'],
+    filters: normalizedFilters,
+    normalize: normalizeAlertRecord,
+    getId: (item) => item.id,
+    getTimestamp: (item) => item.timestamp,
+    matchesFilter: matchesAlertFilter,
+    applyQueryFilters: applyAlertQueryFilters,
+    channelPrefix: 'realtime:alerts',
+  });
 
-    if (!supabase) {
-      setIsLive(false);
-      return;
-    }
+  const transitionAlertStatus = useCallback(
+    async (params: {
+      alertId: string;
+      newStatus: AlertStatusType;
+      expectedVersion?: number;
+      reason?: string;
+      assignedTo?: string;
+      actor?: AlertActorContext;
+    }): Promise<AlertTransitionResult> => {
+      const target = stream.items.find((a) => a.id === params.alertId);
+      const currentStatus: AlertStatusType = target?.status || 'UNREVIEWED';
+      const expectedVersion = params.expectedVersion ?? target?.version ?? 1;
 
-    // Subscribe to realtime changes on the 'alerts' table
-    const channel = supabase
-      .channel('realtime:alerts')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'alerts' },
-        (payload) => {
-          if (payload.eventType === 'INSERT') {
-            const newRecord = normalizeAlertRecord(payload.new);
-            setAlerts((prev) => [newRecord, ...prev.filter((a) => a.id !== newRecord.id)]);
-          } else if (payload.eventType === 'UPDATE') {
-            const updatedRecord = normalizeAlertRecord(payload.new);
-            setAlerts((prev) => prev.map((a) => (a.id === updatedRecord.id ? updatedRecord : a)));
-          } else if (payload.eventType === 'DELETE') {
-            const oldId = String(payload.old?.id);
-            setAlerts((prev) => prev.filter((a) => a.id !== oldId));
-          }
+      setMutationError(null);
+      setUpdatingAlertId(params.alertId);
+
+      try {
+        // Wait strictly for database persistence before reflecting new status in UI
+        const result = await executeAlertStatusTransition({
+          client,
+          alertId: params.alertId,
+          currentStatus,
+          newStatus: params.newStatus,
+          expectedVersion,
+          reason: params.reason,
+          assignedTo: params.assignedTo,
+          actor: params.actor ?? { role: 'ANALYST' },
+        });
+
+        if (!result.ok || !result.alert) {
+          setMutationError(result.error || 'Failed to persist alert status change.');
+          return result;
         }
-      )
-      .subscribe((status) => {
-        setIsLive(status === 'SUBSCRIBED');
-      });
 
-    return () => {
-      if (supabase && channel) {
-        supabase.removeChannel(channel);
+        const persisted = result.alert;
+        stream.applyLocalMutation((prev) =>
+          prev
+            .map((a) => (a.id === persisted.id ? persisted : a))
+            .filter((a) => matchesAlertFilter(a, normalizedFilters))
+        );
+        return result;
+      } finally {
+        setUpdatingAlertId((curr) => (curr === params.alertId ? null : curr));
       }
-    };
-  }, [fetchAlerts]);
+    },
+    [client, normalizedFilters, stream.items, stream.applyLocalMutation]
+  );
+
+  const updateAlertStatus = useCallback(
+    async (
+      alertId: string,
+      newStatus: AnomalyEvent['status'],
+      actor?: AlertActorContext
+    ): Promise<AlertTransitionResult> => {
+      return transitionAlertStatus({ alertId, newStatus, actor });
+    },
+    [transitionAlertStatus]
+  );
+
+  const addAlertNote = useCallback(
+    async (
+      alertId: string,
+      note: string,
+      actor?: AlertActorContext
+    ) => {
+      setMutationError(null);
+      const res = await createAlertNote({
+        client,
+        alertId,
+        note,
+        actor: actor ?? { role: 'ANALYST' },
+      });
+      if (!res.ok) {
+        setMutationError(res.error || 'Failed to save investigation note.');
+      }
+      return res;
+    },
+    [client]
+  );
+
+  const clearMutationError = useCallback(() => setMutationError(null), []);
+
+  const setAlerts = useCallback(
+    (updater: AnomalyEvent[] | ((prev: AnomalyEvent[]) => AnomalyEvent[])) => {
+      if (typeof updater === 'function') {
+        stream.applyLocalMutation(updater);
+      } else {
+        stream.applyLocalMutation(() => updater);
+      }
+    },
+    [stream.applyLocalMutation]
+  );
 
   return {
-    alerts,
+    alerts: stream.items,
     setAlerts,
-    loading,
-    error,
-    isLive,
-    reload: fetchAlerts,
+    loading: stream.loading,
+    connected: stream.connected,
+    reconnecting: stream.reconnecting,
+    offline: stream.offline,
+    stale: stream.stale,
+    error: mutationError || stream.error,
+    mutationError,
+    clearMutationError,
+    updatingAlertId,
+    connectionState: stream.connectionState,
+    lastSyncedAt: stream.lastSyncedAt,
+    pendingNewCount: stream.pendingNewCount,
+    totalCount: stream.totalCount,
+    page: stream.page,
+    pageSize: stream.pageSize,
+    hasMore: stream.hasMore,
+    isLive: stream.isLive,
+    reload: stream.reload,
+    transitionAlertStatus,
+    updateAlertStatus,
+    addAlertNote,
   };
 }

@@ -1,72 +1,142 @@
 import React from 'react';
 import { MetricsBar } from '../components/MetricsBar';
+import { ServiceHealthStrip } from '../components/ServiceHealthStrip';
 import { TrafficVelocityCard } from '../components/TrafficVelocityCard';
 import { ThreatVectorRadar } from '../components/ThreatVectorRadar';
 import { PriorityTriageStream } from '../components/PriorityTriageStream';
 import { OrbitCopilotCard } from '../components/OrbitCopilotCard';
-import { TrafficPoint, ThreatVector, AnomalyEvent, ChatMessage } from '../types';
+import { LiveEventPreviewCard } from '../components/LiveEventPreviewCard';
+import { ThreatVector, AnomalyEvent, ChatMessage } from '../types';
+import { NetworkEvent } from '../types/network';
+import { SocDashboardMetrics, SocServiceHealth } from '../lib/socMetrics';
+import {
+  TrafficAnalyticsResult,
+  TrafficTimeRange,
+  TrafficWindowAnchor,
+} from '../lib/trafficAnalytics';
+import { RealtimeConnectionState } from '../lib/realtimeStream';
 
 interface OverviewViewProps {
-  throughput: string;
-  activeFlows: number;
-  threatsCount: number;
-  mitigatedCount: number;
-  trafficData: TrafficPoint[];
+  metrics: SocDashboardMetrics;
+  serviceHealth: SocServiceHealth;
+  trafficAnalytics: TrafficAnalyticsResult;
+  onTrafficRangeChange: (range: TrafficTimeRange) => void;
+  onTrafficAnchorChange: (anchor: TrafficWindowAnchor) => void;
   isLive: boolean;
   onToggleLive: () => void;
-  threatVector: ThreatVector;
+  trafficLoading: boolean;
+  trafficConnectionState: RealtimeConnectionState;
+  trafficError: string | null;
+  trafficStale: boolean;
+  networkEvents: NetworkEvent[];
+  eventsLoading: boolean;
+  eventsConnectionState: RealtimeConnectionState;
+  eventsError: string | null;
+  eventsStale: boolean;
+  onViewAllTraffic: () => void;
+  threatVector: ThreatVector | null;
   onIsolateVector: () => void;
+  threatLoading: boolean;
+  threatConnectionState: RealtimeConnectionState;
+  threatError: string | null;
+  threatStale: boolean;
   anomalies: AnomalyEvent[];
   onReviewAnomaly: (id: string) => void;
   onAnalyzePayload: (anomaly: AnomalyEvent) => void;
+  alertsLoading: boolean;
+  alertsConnectionState: RealtimeConnectionState;
+  alertsError: string | null;
+  alertsStale: boolean;
   chatMessages: ChatMessage[];
   onSendMessage: (text: string) => void;
   isCopilotLoading: boolean;
+  overallConnectionState: RealtimeConnectionState;
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
-  throughput,
-  activeFlows,
-  threatsCount,
-  mitigatedCount,
-  trafficData,
+  metrics,
+  serviceHealth,
+  trafficAnalytics,
+  onTrafficRangeChange,
+  onTrafficAnchorChange,
   isLive,
   onToggleLive,
+  trafficLoading,
+  trafficConnectionState,
+  trafficError,
+  trafficStale,
+  networkEvents,
+  eventsLoading,
+  eventsConnectionState,
+  eventsError,
+  eventsStale,
+  onViewAllTraffic,
   threatVector,
   onIsolateVector,
+  threatLoading,
+  threatConnectionState,
+  threatError,
+  threatStale,
   anomalies,
   onReviewAnomaly,
   onAnalyzePayload,
+  alertsLoading,
+  alertsConnectionState,
+  alertsError,
+  alertsStale,
   chatMessages,
   onSendMessage,
   isCopilotLoading,
+  overallConnectionState,
 }) => {
   return (
     <div className="flex flex-col gap-5">
-      {/* Metrics Row */}
+      {/* Service & Telemetry Freshness Strip */}
+      <ServiceHealthStrip health={serviceHealth} />
+
+      {/* Real-Time Metrics Row */}
       <MetricsBar
-        throughput={throughput}
-        activeFlows={activeFlows}
-        threatsCount={threatsCount}
-        mitigatedCount={mitigatedCount}
+        metrics={metrics}
+        serviceHealth={serviceHealth}
+        connectionState={overallConnectionState}
       />
 
-      {/* Row Main: Traffic Velocity + Threat Vector Radar */}
+      {/* Row Main: Traffic Velocity + Primary Threat Vector */}
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <div className="lg:col-span-2">
           <TrafficVelocityCard
-            data={trafficData}
+            analytics={trafficAnalytics}
+            onRangeChange={onTrafficRangeChange}
+            onAnchorChange={onTrafficAnchorChange}
             onToggleLive={onToggleLive}
             isLive={isLive}
+            loading={trafficLoading}
+            connectionState={trafficConnectionState}
+            error={trafficError}
+            stale={trafficStale}
           />
         </div>
         <div className="lg:col-span-1">
           <ThreatVectorRadar
             vector={threatVector}
             onIsolateVector={onIsolateVector}
+            loading={threatLoading}
+            connectionState={threatConnectionState}
+            error={threatError}
+            stale={threatStale}
           />
         </div>
       </section>
+
+      {/* Live Network Events Preview */}
+      <LiveEventPreviewCard
+        events={networkEvents}
+        loading={eventsLoading}
+        connectionState={eventsConnectionState}
+        error={eventsError}
+        stale={eventsStale}
+        onViewAll={onViewAllTraffic}
+      />
 
       {/* Row Bottom: Priority Triage Stream + Orbit AI Copilot */}
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
@@ -75,6 +145,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             anomalies={anomalies}
             onReviewAnomaly={onReviewAnomaly}
             onAnalyzePayload={onAnalyzePayload}
+            loading={alertsLoading}
+            connectionState={alertsConnectionState}
+            error={alertsError}
+            stale={alertsStale}
           />
         </div>
         <div className="lg:col-span-1">

@@ -3,18 +3,19 @@ import { CyberIncident, IncidentStatusType, SeverityLevel } from '../types';
 import { useRealtimeIncidents } from '../hooks/useRealtimeIncidents';
 import { IncidentDetailDrawer } from '../components/IncidentDetailDrawer';
 import { HumanInTheLoopResponsePanel } from '../components/HumanInTheLoopResponsePanel';
+import { RealtimeStatusBadge, RealtimeStatusBanner } from '../components/RealtimeStatusBanner';
 import {
   ShieldAlert,
   Search,
   Filter,
   CheckCircle2,
-  UserCheck,
-  Activity,
   Layers,
   AlertTriangle,
   Clock,
   User,
   ExternalLink,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 
 interface IncidentsViewProps {
@@ -22,18 +23,35 @@ interface IncidentsViewProps {
 }
 
 export const IncidentsView: React.FC<IncidentsViewProps> = ({ onTriggerToast }) => {
-  const {
-    incidents,
-    loading,
-    isLive,
-    updateIncidentStatus,
-    assignAnalyst,
-  } = useRealtimeIncidents();
-
   const [selectedIncident, setSelectedIncident] = useState<CyberIncident | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [severityFilter, setSeverityFilter] = useState<string>('ALL');
+  const [page, setPage] = useState(1);
+  const pageSize = 25;
+
+  const {
+    incidents,
+    loading,
+    connectionState,
+    error,
+    stale,
+    lastSyncedAt,
+    pendingNewCount,
+    hasMore,
+    reload,
+    updateIncidentStatus,
+    assignAnalyst,
+  } = useRealtimeIncidents({
+    includeNotifications: true,
+    page,
+    pageSize,
+    filters: {
+      status: statusFilter,
+      severity: severityFilter,
+      search: searchQuery,
+    },
+  });
 
   const getSeverityStyle = (severity: SeverityLevel) => {
     switch (severity) {
@@ -171,19 +189,25 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ onTriggerToast }) 
             type="text"
             placeholder="Search incident ID, IP, target asset, or attack vector..."
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setPage(1);
+            }}
             className="w-full pl-10 pr-4 py-2.5 bg-[#f0f5f3] rounded-xl text-xs font-semibold text-[#253835] placeholder-[#6c8582] outline-none border border-[#d4deda] focus:border-[#334d4a]"
           />
         </div>
 
         {/* Filters */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
           <div className="flex items-center gap-1.5 bg-[#f0f5f3] px-3 py-1.5 rounded-xl border border-[#d4deda]">
             <Filter className="w-3.5 h-3.5 text-[#6c8582]" />
             <span className="text-[11px] font-bold text-[#6c8582] uppercase">Status:</span>
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(1);
+              }}
               className="bg-transparent text-xs font-bold text-[#253835] outline-none cursor-pointer"
             >
               <option value="ALL">ALL STATUSES</option>
@@ -200,7 +224,10 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ onTriggerToast }) 
             <span className="text-[11px] font-bold text-[#6c8582] uppercase">Severity:</span>
             <select
               value={severityFilter}
-              onChange={(e) => setSeverityFilter(e.target.value)}
+              onChange={(e) => {
+                setSeverityFilter(e.target.value);
+                setPage(1);
+              }}
               className="bg-transparent text-xs font-bold text-[#253835] outline-none cursor-pointer"
             >
               <option value="ALL">ALL SEVERITIES</option>
@@ -211,12 +238,20 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ onTriggerToast }) 
             </select>
           </div>
 
-          <div className="flex items-center gap-2 text-xs font-bold text-[#334d4a] px-3 py-2 rounded-xl bg-[#334d4a]/10">
-            <span className={`w-2 h-2 rounded-full ${isLive ? 'bg-[#2d9d78] animate-pulse' : 'bg-[#d49b28]'}`} />
-            <span>{isLive ? 'REALTIME SYNC ON' : 'POLLING ACTIVE'}</span>
-          </div>
+          <RealtimeStatusBadge connectionState={connectionState} stale={stale} />
         </div>
       </div>
+
+      <RealtimeStatusBanner
+        connectionState={connectionState}
+        error={error}
+        stale={stale}
+        lastSyncedAt={lastSyncedAt}
+        pendingNewCount={pendingNewCount}
+        onRetry={reload}
+        onJumpToLatest={() => setPage(1)}
+        sourceName="Incidents & Notifications"
+      />
 
       {/* Human-in-the-Loop AI Response Control Panel */}
       <HumanInTheLoopResponsePanel onTriggerToast={onTriggerToast} />
@@ -230,18 +265,44 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ onTriggerToast }) 
               Active Correlated Security Incidents
             </h2>
           </div>
-          <span className="text-[11px] font-bold px-3 py-1 rounded-full bg-[#334d4a]/10 text-[#334d4a]">
-            SHOWING ({filteredIncidents.length})
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-bold px-3 py-1 rounded-full bg-[#334d4a]/10 text-[#334d4a]">
+              SHOWING ({filteredIncidents.length}) · PAGE {page}
+            </span>
+            <button
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={page <= 1}
+              className="px-2.5 py-1 rounded-full border border-[#d4deda] bg-white text-xs font-bold text-[#334d4a] disabled:opacity-40 cursor-pointer flex items-center gap-1"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setPage((p) => p + 1)}
+              disabled={!hasMore}
+              className="px-2.5 py-1 rounded-full border border-[#d4deda] bg-white text-xs font-bold text-[#334d4a] disabled:opacity-40 cursor-pointer flex items-center gap-1"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
-          {filteredIncidents.length === 0 ? (
+          {loading && filteredIncidents.length === 0 ? (
+            <div className="py-12 text-center text-xs font-bold text-[#6c8582]">
+              Loading correlated incidents from Supabase...
+            </div>
+          ) : filteredIncidents.length === 0 ? (
             <div className="py-12 px-4 text-center bg-[#f8faf9] rounded-2xl border border-dashed border-[#c2d1cc]">
               <CheckCircle2 className="w-8 h-8 text-[#2d9d78] mx-auto mb-2 opacity-70" />
-              <p className="text-xs font-bold text-[#334d4a] m-0">No Cyber Incidents Found</p>
+              <p className="text-xs font-bold text-[#334d4a] m-0">
+                {connectionState === 'offline' || connectionState === 'error'
+                  ? 'Incidents Feed Unavailable'
+                  : 'No Cyber Incidents Found'}
+              </p>
               <p className="text-[11px] text-[#6c8582] mt-1 m-0">
-                No incidents in database match status filter '{statusFilter}' and severity filter '{severityFilter}'.
+                {connectionState === 'offline' || connectionState === 'error'
+                  ? error || 'Unable to query public.incidents from Supabase.'
+                  : `No incidents in database match status filter '${statusFilter}' and severity filter '${severityFilter}'.`}
               </p>
             </div>
           ) : (
@@ -332,9 +393,13 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ onTriggerToast }) 
                     <td className="py-3.5 px-3 text-right" onClick={(e) => e.stopPropagation()}>
                       <div className="flex items-center justify-end gap-1.5">
                         <button
-                          onClick={() => {
-                            updateIncidentStatus(inc.id, 'ACKNOWLEDGED');
-                            onTriggerToast(`Incident ${inc.id} Acknowledged`);
+                          onClick={async () => {
+                            const res = await updateIncidentStatus(inc.id, 'ACKNOWLEDGED');
+                            onTriggerToast(
+                              res.ok
+                                ? `Incident ${inc.id} Acknowledged`
+                                : res.error || `Failed to acknowledge incident ${inc.id}`
+                            );
                           }}
                           disabled={inc.status === 'ACKNOWLEDGED'}
                           className={`text-[11px] font-bold py-1 px-2.5 rounded-lg border-none cursor-pointer transition-all ${
@@ -347,9 +412,13 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ onTriggerToast }) 
                         </button>
 
                         <button
-                          onClick={() => {
-                            updateIncidentStatus(inc.id, 'RESOLVED');
-                            onTriggerToast(`Incident ${inc.id} Resolved`);
+                          onClick={async () => {
+                            const res = await updateIncidentStatus(inc.id, 'RESOLVED');
+                            onTriggerToast(
+                              res.ok
+                                ? `Incident ${inc.id} Resolved`
+                                : res.error || `Failed to resolve incident ${inc.id}`
+                            );
                           }}
                           disabled={inc.status === 'RESOLVED'}
                           className={`text-[11px] font-bold py-1 px-2.5 rounded-lg border-none cursor-pointer transition-all ${
@@ -382,16 +451,22 @@ export const IncidentsView: React.FC<IncidentsViewProps> = ({ onTriggerToast }) 
         <IncidentDetailDrawer
           incident={selectedIncident}
           onClose={() => setSelectedIncident(null)}
-          onUpdateStatus={(id, st) => {
-            updateIncidentStatus(id, st);
-            if (selectedIncident && selectedIncident.id === id) {
-              setSelectedIncident((prev) => (prev ? { ...prev, status: st } : null));
+          onUpdateStatus={async (id, st) => {
+            const res = await updateIncidentStatus(id, st);
+            if (res.ok) {
+              setSelectedIncident((prev) => (prev && prev.id === id ? { ...prev, status: st } : prev));
+            } else {
+              onTriggerToast(res.error || 'Failed to update incident status');
             }
           }}
-          onAssignAnalyst={(id, analyst) => {
-            assignAnalyst(id, analyst);
-            if (selectedIncident && selectedIncident.id === id) {
-              setSelectedIncident((prev) => (prev ? { ...prev, assigned_to: analyst } : null));
+          onAssignAnalyst={async (id, analyst) => {
+            const res = await assignAnalyst(id, analyst);
+            if (res.ok) {
+              setSelectedIncident((prev) =>
+                prev && prev.id === id ? { ...prev, assigned_to: analyst } : prev
+              );
+            } else {
+              onTriggerToast(res.error || 'Failed to assign analyst');
             }
           }}
           onTriggerToast={onTriggerToast}

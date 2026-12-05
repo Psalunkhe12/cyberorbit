@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { authorizedFetch } from '../lib/apiClient';
 import {
   ShieldAlert,
   CheckCircle,
@@ -36,17 +37,21 @@ export const HumanInTheLoopResponsePanel: React.FC<HumanInTheLoopResponsePanelPr
 }) => {
   const [actions, setActions] = useState<ResponseActionRecordUI[]>([]);
   const [loading, setLoading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const fetchActions = async () => {
     setLoading(true);
+    setActionError(null);
     try {
-      const res = await fetch('/api/response-actions');
-      if (res.ok) {
-        const data = await res.json();
-        setActions(data);
+      const res = await authorizedFetch('/api/response-actions');
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status} loading response queue`);
       }
-    } catch (err) {
-      console.error('Failed to fetch response actions:', err);
+      const data = await res.json();
+      setActions(data);
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to load response actions.');
     } finally {
       setLoading(false);
     }
@@ -57,10 +62,10 @@ export const HumanInTheLoopResponsePanel: React.FC<HumanInTheLoopResponsePanelPr
   }, []);
 
   const handleDecide = async (actionId: string, decision: 'APPROVED' | 'REJECTED') => {
+    setActionError(null);
     try {
-      const res = await fetch('/api/response-actions/decide', {
+      const res = await authorizedFetch('/api/response-actions/decide', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action_id: actionId,
           decision,
@@ -68,31 +73,22 @@ export const HumanInTheLoopResponsePanel: React.FC<HumanInTheLoopResponsePanelPr
         }),
       });
 
-      if (res.ok) {
-        const updatedRecord: ResponseActionRecordUI = await res.json();
-        setActions((prev) =>
-          prev.map((a) => (a.id === actionId ? updatedRecord : a))
-        );
-        onTriggerToast(
-          `Action ${updatedRecord.action} on ${updatedRecord.target} was ${decision} by ${currentOperatorName}`
-        );
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(payload.error || `HTTP ${res.status} persisting response decision`);
       }
-    } catch (err) {
-      console.error('Failed to record decision:', err);
-      // Local optimistic update
+
+      const updatedRecord: ResponseActionRecordUI = payload;
       setActions((prev) =>
-        prev.map((a) =>
-          a.id === actionId
-            ? {
-                ...a,
-                status: decision,
-                approved_by: currentOperatorName,
-                timestamp: new Date().toISOString(),
-              }
-            : a
-        )
+        prev.map((a) => (a.id === actionId ? updatedRecord : a))
       );
-      onTriggerToast(`Action ${decision} for ${actionId}`);
+      onTriggerToast(
+        `Action ${updatedRecord.action} on ${updatedRecord.target} was ${decision} by ${currentOperatorName}`
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to persist response decision.';
+      setActionError(msg);
+      onTriggerToast(msg);
     }
   };
 
@@ -157,6 +153,11 @@ export const HumanInTheLoopResponsePanel: React.FC<HumanInTheLoopResponsePanelPr
       </div>
 
       {/* Pending Approval Queue */}
+      {actionError && (
+        <div className="bg-[#fde8e8] border border-[#f8b4b4] text-[#a61b1b] px-4 py-3 rounded-2xl text-xs font-semibold">
+          {actionError}
+        </div>
+      )}
       <div className="bg-white rounded-[32px] p-6 border border-[#d4deda] shadow-sm">
         <div className="flex justify-between items-center mb-4">
           <h3 className="font-display text-base font-extrabold text-[#253835] m-0 flex items-center gap-2">

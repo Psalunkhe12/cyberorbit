@@ -138,6 +138,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(session?.user ?? null);
       if (session?.user) {
         fetchUserProfile(session.user.id, session.user.email ?? '');
+      } else {
+        setProfile(DEMO_PROFILES.VIEWER);
       }
     });
 
@@ -174,35 +176,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let loggedProfile = DEMO_PROFILES.ANALYST;
 
     if (supabase && password) {
-      try {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email,
-          password,
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email,
+        password,
+      });
+
+      if (error) {
+        throw new Error(error.message || 'Authentication failed. Check email and password.');
+      }
+
+      if (data.user) {
+        setUser(data.user);
+        setSession(data.session);
+        await fetchUserProfile(data.user.id, data.user.email ?? '');
+        logAuditAction({
+          user: data.user.email || email,
+          action: 'LOGIN',
+          entity: data.user.id,
+          old_value: null,
+          new_value: { status: 'AUTHENTICATED' },
         });
-
-        if (error) {
-          throw error;
-        }
-
-        if (data.user) {
-          setUser(data.user);
-          setSession(data.session);
-          await fetchUserProfile(data.user.id, data.user.email ?? '');
-          logAuditAction({
-            user: data.user.email || email,
-            action: 'LOGIN',
-            entity: data.user.id,
-            old_value: null,
-            new_value: { status: 'AUTHENTICATED' },
-          });
-          return true;
-        }
-      } catch (err) {
-        console.error('Supabase login error:', err);
+        return true;
       }
     }
 
-    // Demo Mode Sign-in Matching
+    // Explicit Demo Mode shortcut (no password provided)
     const matchedRole = (Object.keys(DEMO_PROFILES) as UserRole[]).find(
       (r) => DEMO_PROFILES[r].email.toLowerCase() === email.toLowerCase()
     );
@@ -240,19 +238,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     role: UserRole
   ): Promise<boolean> => {
     if (supabase) {
-      try {
-        const { data, error } = await supabase.auth.signUp({
-          email,
-          password,
-          options: {
-            data: { name, role },
-          },
-        });
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          data: { name, role },
+        },
+      });
 
-        if (error) throw error;
+      if (error) {
+        throw new Error(error.message || 'Sign-up failed.');
+      }
 
-        if (data.user) {
-          // Insert profile into database
+      if (data.user) {
+        if (data.session) {
+          setUser(data.user);
+          setSession(data.session);
           await supabase.from('user_profiles').insert([
             {
               user_id: data.user.id,
@@ -261,14 +262,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               role,
             },
           ]);
+          setProfile({
+            id: data.user.id,
+            email,
+            name,
+            role,
+            avatarColor: DEMO_PROFILES[role]?.avatarColor || '#334d4a',
+            initials: name.slice(0, 2).toUpperCase(),
+          });
+          return true;
         }
-        return true;
-      } catch (err) {
-        console.error('Supabase signup error:', err);
+        throw new Error('Account created! Please check your email to confirm before signing in.');
       }
     }
 
-    // Local profile setup
+    // Local profile setup when Supabase is not configured
     setProfile({
       id: `usr-${Date.now()}`,
       email,
@@ -332,4 +340,8 @@ export const useAuth = () => {
     throw new Error('useAuth must be used within an AuthProvider');
   }
   return context;
+};
+
+export const useOptionalAuth = () => {
+  return useContext(AuthContext);
 };

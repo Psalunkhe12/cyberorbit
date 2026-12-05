@@ -58,19 +58,61 @@ export interface CyberIncident {
 }
 
 
+export type AlertStatusType = 'UNREVIEWED' | 'CONFIRMED' | 'MITIGATED' | 'DISMISSED';
+
+export interface AlertStatusHistoryItem {
+  id: string;
+  alert_id: string;
+  previous_status: AlertStatusType;
+  new_status: AlertStatusType;
+  changed_by: string;
+  changed_by_name?: string | null;
+  changed_by_role?: string | null;
+  reason?: string | null;
+  version_after: number;
+  created_at: string;
+}
+
+export interface AlertNoteItem {
+  id: string;
+  alert_id: string;
+  author_email: string;
+  author_name?: string | null;
+  author_role?: string | null;
+  note: string;
+  created_at: string;
+}
+
 export interface AnomalyEvent {
   id: string;
   severity: SeverityLevel;
   event: string;
   ip: string;
+  destIp?: string | null;
+  sourcePort?: number | null;
+  destinationPort?: number | null;
+  protocol?: string | null;
   asset: string;
   timestamp: string;
-  status: 'UNREVIEWED' | 'CONFIRMED' | 'MITIGATED' | 'DISMISSED';
+  detectedAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  status: AlertStatusType;
   confidence: number;
   payloadSnippet: string;
   geoOrigin: string;
   cveId?: string;
   attackVector?: string;
+  ruleId?: string | null;
+  ruleName?: string | null;
+  source?: string | null;
+  rawEvent?: Record<string, unknown> | null;
+  incidentId?: string | null;
+  assignedTo?: string | null;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  updatedBy?: string | null;
+  version?: number;
 }
 
 export interface TrafficPoint {

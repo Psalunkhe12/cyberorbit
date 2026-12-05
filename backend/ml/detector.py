@@ -1,9 +1,9 @@
 import os
 import json
 from pathlib import Path
-from typing import Dict, Any, Tuple, Optional, Union
+from typing import List, Dict, Any, Tuple, Optional, Union
 from backend.config.settings import settings
-from backend.ml.features import FeatureExtractor
+from backend.ml.features import FEATURE_NAMES, FeatureExtractor
 from backend.ml.train import MODEL_VERSION, ModelTrainer
 
 try:
@@ -93,12 +93,23 @@ class MLDetector:
                 # Normalize decision function score into 0.0 to 1.0 anomaly score range
                 # decision_function ranges roughly -0.5 (extreme anomaly) to +0.5 (normal)
                 anomaly_score = float(max(0.0, min(1.0, round(0.5 - raw_decision, 4))))
+                scaled_row = [float(v) for v in X_scaled[0]]
+                contributions = [
+                    {
+                        "feature": FEATURE_NAMES[i],
+                        "value": round(float(features[i]), 4),
+                        "z_score": round(scaled_row[i], 3),
+                    }
+                    for i in range(len(FEATURE_NAMES))
+                ]
+                contributions.sort(key=lambda c: abs(c["z_score"]), reverse=True)
 
                 return {
                     "anomaly_score": anomaly_score,
                     "is_anomaly": is_anomaly,
                     "model_version": self.model_version,
                     "description": "Anomalous network behavior detected" if is_anomaly else "Normal network behavior",
+                    "top_contributing_features": contributions[:3],
                 }
             except Exception as err:
                 print(f"[MLDetector Error] Model prediction failed: {err}")

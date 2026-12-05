@@ -1,37 +1,123 @@
-import React, { useState } from 'react';
-import { AnomalyEvent, SeverityLevel } from '../types';
-import { Bell, ShieldCheck, Sparkles, Filter, CheckSquare, Square, Trash2, Eye } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertStatusType,
+  AnomalyEvent,
+  SeverityLevel,
+} from '../types';
+import {
+  Bell,
+  ShieldCheck,
+  Sparkles,
+  CheckSquare,
+  Square,
+  Eye,
+  Search,
+  ChevronLeft,
+  ChevronRight,
+  AlertTriangle,
+  WifiOff,
+  Loader2,
+  Lock,
+} from 'lucide-react';
 import { AlertDetailDrawer } from '../components/AlertDetailDrawer';
+import { useRealtimeAlerts } from '../hooks/useRealtimeAlerts';
+import { useAuth } from '../context/AuthContext';
+import { authorizedFetch } from '../lib/apiClient';
+import { SupabaseClientLike } from '../lib/realtimeStream';
+import { AlertTransitionResult, getAllowedNextAlertStatuses } from '../lib/alertWorkflow';
+import { getAccessibleSeverityMeta } from '../lib/socMetrics';
 
 interface AlertsConsoleViewProps {
-  anomalies: AnomalyEvent[];
-  onReviewAnomaly: (id: string) => void;
-  onAnalyzePayload: (anomaly: AnomalyEvent) => void;
+  anomalies?: AnomalyEvent[];
+  onReviewAnomaly?: (id: string) => void;
+  onAnalyzePayload?: (anomaly: AnomalyEvent) => void;
   onTriggerToast: (msg: string) => void;
+  client?: SupabaseClientLike | null;
 }
 
-export const AlertsConsoleView: React.FC<AlertsConsoleViewProps> = ({
-  anomalies,
-  onReviewAnomaly,
-  onAnalyzePayload,
-  onTriggerToast,
-}) => {
-  const [filterSeverity, setFilterSeverity] = useState<SeverityLevel | 'ALL'>('ALL');
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [aiSummary, setAiSummary] = useState<string | null>(null);
-  const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
-  const [selectedAlertForDetail, setSelectedAlertForDetail] = useState<AnomalyEvent | null>(null);
+const PAGE_SIZE = 20;
 
-  const filtered = anomalies.filter((a) => {
-    if (filterSeverity !== 'ALL' && a.severity !== filterSeverity) return false;
-    return true;
+export const AlertsConsoleView: React.FC<AlertsConsoleViewProps> = ({
+  onTriggerToast,
+  client,
+}) => {
+  const { profile, permissions, role } = useAuth();
+
+  const [filterSeverity, setFilterSeverity] = useState<SeverityLevel | 'ALL'>('ALL');
+  const [filterStatus, setFilterStatus] = useState<AlertStatusType | 'ALL'>('ALL');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [page, setPage] = useState(1);
+
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedAlertId, setSelectedAlertId] = useState<string | null>(null);
+  const [selectedAlertFallback, setSelectedAlertFallback] = useState<AnomalyEvent | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  const [aiSummary, setAiSummary] = useState<string | null>(null);
+  const [aiSummaryError, setAiSummaryError] = useState<string | null>(null);
+  const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  const {
+    alerts,
+    loading,
+    offline,
+    error,
+    mutationError,
+    clearMutationError,
+    updatingAlertId,
+    connectionState,
+    stale,
+    totalCount,
+    hasMore,
+    reload,
+    transitionAlertStatus,
+  } = useRealtimeAlerts({
+    enabled: true,
+    page,
+    pageSize: PAGE_SIZE,
+    filters: {
+      severity: filterSeverity,
+      status: filterStatus,
+      search: debouncedSearch,
+    },
+    ...(client !== undefined ? { client } : {}),
   });
 
+  const activeDetailAlert = selectedAlertId
+    ? alerts.find((a) => a.id === selectedAlertId) ?? selectedAlertFallback
+    : null;
+
+  const handleOpenDetail = (item: AnomalyEvent) => {
+    setSelectedAlertId(item.id);
+    setSelectedAlertFallback(item);
+  };
+
+  const handleSeverityChange = (sev: SeverityLevel | 'ALL') => {
+    setFilterSeverity(sev);
+    setPage(1);
+    setSelectedIds([]);
+  };
+
+  const handleStatusChange = (st: AlertStatusType | 'ALL') => {
+    setFilterStatus(st);
+    setPage(1);
+    setSelectedIds([]);
+  };
+
   const toggleSelectAll = () => {
-    if (selectedIds.length === filtered.length) {
+    if (selectedIds.length === alerts.length && alerts.length > 0) {
       setSelectedIds([]);
     } else {
-      setSelectedIds(filtered.map((a) => a.id));
+      setSelectedIds(alerts.map((a) => a.id));
     }
   };
 
@@ -41,121 +127,312 @@ export const AlertsConsoleView: React.FC<AlertsConsoleViewProps> = ({
     );
   };
 
-  const handleBulkMitigate = () => {
-    selectedIds.forEach((id) => onReviewAnomaly(id));
-    setSelectedIds([]);
+  const handleTransition = async (
+    alert: AnomalyEvent,
+    nextStatus: AlertStatusType,
+    reason?: string
+  ): Promise<AlertTransitionResult> => {
+    const res = await transitionAlertStatus({
+      alertId: alert.id,
+      newStatus: nextStatus,
+      expectedVersion: alert.version ?? 1,
+      reason,
+      actor: {
+        role,
+        email: profile?.email,
+        name: profile?.name,
+      },
+    });
+    if (res.ok && res.alert && selectedAlertId === res.alert.id) {
+      setSelectedAlertFallback(res.alert);
+    }
+    return res;
+  };
+
+  const handleQuickRowAction = async (item: AnomalyEvent) => {
+    const allowed = getAllowedNextAlertStatuses(item.status);
+    if (allowed.length === 0) return;
+
+    const preferredNext: AlertStatusType =
+      item.status === 'UNREVIEWED'
+        ? 'CONFIRMED'
+        : item.status === 'CONFIRMED'
+        ? 'MITIGATED'
+        : 'UNREVIEWED';
+
+    const targetStatus = allowed.includes(preferredNext) ? preferredNext : allowed[0];
+    const res = await handleTransition(item, targetStatus);
+    if (res.ok) {
+      onTriggerToast(`Alert updated to ${targetStatus}`);
+    } else if (res.error) {
+      onTriggerToast(res.error);
+    }
+  };
+
+  const handleBulkConfirm = async () => {
+    if (!permissions.canTriageAlerts) {
+      onTriggerToast(`Unauthorized: Read-only role '${role}' cannot modify alerts.`);
+      return;
+    }
+
+    setBulkBusy(true);
+    let updatedCount = 0;
+    let skippedInvalid = 0;
+    let failedCount = 0;
+
+    try {
+      for (const id of selectedIds) {
+        const item = alerts.find((a) => a.id === id);
+        if (!item) continue;
+        if (!getAllowedNextAlertStatuses(item.status).includes('CONFIRMED')) {
+          skippedInvalid += 1;
+          continue;
+        }
+        const res = await handleTransition(item, 'CONFIRMED', 'Bulk analyst confirmation');
+        if (res.ok) {
+          updatedCount += 1;
+        } else {
+          failedCount += 1;
+        }
+      }
+      setSelectedIds([]);
+      onTriggerToast(
+        `Bulk update complete: ${updatedCount} confirmed, ${skippedInvalid} skipped (invalid transition), ${failedCount} failed.`
+      );
+    } finally {
+      setBulkBusy(false);
+    }
   };
 
   const handleGenerateSummary = async () => {
+    if (!permissions.canTriggerAIAnalysis) {
+      setAiSummaryError(`Unauthorized: Role '${role}' cannot run AI executive summaries.`);
+      return;
+    }
+
     setIsGeneratingSummary(true);
+    setAiSummaryError(null);
     try {
-      const res = await fetch('/api/copilot', {
+      const res = await authorizedFetch('/api/copilot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: 'Generate a 3-bullet executive incident summary of all active unreviewed security anomalies.',
-          context: { anomalies: filtered },
+          message:
+            'Generate a 3-bullet executive incident summary of the visible security alerts.',
+          context: { anomalies: alerts },
         }),
       });
+      if (!res.ok) {
+        throw new Error(`Executive brief endpoint returned HTTP ${res.status}`);
+      }
       const data = await res.json();
-      setAiSummary(data.reply || 'Summary generated.');
-    } catch {
-      setAiSummary('Top risk driver: HTTP Flood on edge-api-02 from Frankfurt Tor exits. Recommend immediate IP range rate-limiting.');
+      setAiSummary(data.reply || 'No summary returned.');
+    } catch (err: any) {
+      setAiSummaryError(
+        err?.message || 'Unable to reach /api/copilot for executive brief.'
+      );
     } finally {
       setIsGeneratingSummary(false);
     }
   };
 
+  const totalPages =
+    totalCount !== null && totalCount > 0 ? Math.max(1, Math.ceil(totalCount / PAGE_SIZE)) : null;
+
   return (
     <div className="flex flex-col gap-5">
       {/* Header Banner */}
-      <div className="bg-white rounded-[32px] p-6 border border-[#d4deda] shadow-sm flex flex-wrap justify-between items-center gap-4">
+      <div className="bg-white rounded-2xl p-6 border border-[#d4deda] shadow-xs flex flex-wrap justify-between items-center gap-4">
         <div>
           <h2 className="font-display text-lg font-extrabold text-[#253835] flex items-center gap-2 m-0">
-            <Bell className="w-5 h-5 text-[#d49b28]" />
-            <span>Alerts & Incident Triage Console</span>
+            <Bell className="w-5 h-5 text-[#d49b28]" aria-hidden="true" />
+            <span>Alerts Management Console</span>
           </h2>
           <p className="text-xs text-[#6c8582] mt-0.5 m-0">
-            Bulk triage, severity escalation, and automated mitigation rule generation.
+            Server-filtered alert triage with versioned transitions, audit trail, and evidence correlation
+            {stale ? ' · Stale stream' : ''}
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {!permissions.canTriageAlerts && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#f0f5f3] border border-[#d4deda] text-[11px] font-bold text-[#6c8582]">
+              <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+              Read-Only ({role})
+            </span>
+          )}
           <button
             onClick={handleGenerateSummary}
-            disabled={isGeneratingSummary}
-            className="bg-[#334d4a] hover:bg-[#253835] text-white px-5 py-2.5 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-2 transition-colors disabled:opacity-50"
+            disabled={isGeneratingSummary || alerts.length === 0 || !permissions.canTriggerAIAnalysis}
+            className="bg-[#334d4a] hover:bg-[#253835] text-white px-4 py-2 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-2 transition-colors disabled:opacity-50"
           >
-            <Sparkles className="w-4 h-4 text-[#d49b28]" />
-            <span>{isGeneratingSummary ? 'Summarizing...' : 'AI Incident Executive Brief'}</span>
+            <Sparkles className="w-4 h-4 text-[#d49b28]" aria-hidden="true" />
+            <span>{isGeneratingSummary ? 'Summarizing...' : 'AI Executive Brief'}</span>
           </button>
         </div>
       </div>
 
-      {/* AI Summary Box */}
+      {/* Advisory AI Error or Summary */}
+      {aiSummaryError && (
+        <div className="bg-[#fde8e8] border border-[#f8b4b4] text-[#a61b1b] px-4 py-3 rounded-2xl text-xs flex justify-between items-center">
+          <span>{aiSummaryError}</span>
+          <button
+            onClick={() => setAiSummaryError(null)}
+            className="text-xs font-bold bg-transparent border-none text-[#a61b1b] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {aiSummary && (
-        <div className="bg-[#334d4a] text-white rounded-[32px] p-6 shadow-xl border border-white/10 relative animate-in fade-in">
+        <div className="bg-[#334d4a] text-white rounded-2xl p-5 border border-[#253835]">
           <div className="flex justify-between items-center mb-2">
             <span className="text-[10px] font-bold tracking-widest text-[#d49b28] uppercase flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5" />
-              ORBIT AI EXECUTIVE INCIDENT BRIEFING
+              ORBIT AI ADVISORY BRIEF
             </span>
             <button
               onClick={() => setAiSummary(null)}
-              className="text-white/60 hover:text-white border-none bg-transparent cursor-pointer text-xs font-bold"
+              className="text-white/70 hover:text-white border-none bg-transparent cursor-pointer text-xs font-bold"
             >
               Dismiss
             </button>
           </div>
-          <p className="text-xs leading-relaxed text-white/90 whitespace-pre-wrap">
+          <p className="text-xs leading-relaxed text-white/90 whitespace-pre-wrap m-0">
             {aiSummary}
           </p>
         </div>
       )}
 
-      {/* Severity Filter Tabs & Bulk Actions */}
-      <div className="flex flex-wrap justify-between items-center gap-3 bg-white p-4 rounded-2xl border border-[#d4deda] shadow-sm">
-        <div className="flex gap-2">
-          {(['ALL', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] as const).map((sev) => (
-            <button
-              key={sev}
-              onClick={() => setFilterSeverity(sev)}
-              className={`px-4 py-1.5 rounded-full text-xs font-bold border-none cursor-pointer transition-all ${
-                filterSeverity === sev
-                  ? 'bg-[#334d4a] text-white shadow-xs'
-                  : 'bg-[#f0f5f3] text-[#6c8582] hover:text-[#253835]'
-              }`}
+      {/* Search, Severity & Status Filter Toolbar */}
+      <div className="flex flex-col gap-3 bg-white p-4 rounded-2xl border border-[#d4deda] shadow-xs">
+        <div className="flex flex-wrap justify-between items-center gap-3">
+          <div className="relative flex-1 min-w-[220px] max-w-md">
+            <Search
+              className="w-4 h-4 text-[#6c8582] absolute left-3 top-1/2 -translate-y-1/2"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              aria-label="Search alerts by event, IP, asset, or attack vector"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Search event, IP, asset, or attack vector..."
+              className="w-full pl-9 pr-3 py-2 rounded-full border border-[#d4deda] text-xs text-[#253835] bg-[#f8faf9] focus:outline-none focus:border-[#334d4a]"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="alert-status-filter" className="text-[11px] font-bold text-[#6c8582]">
+              Status:
+            </label>
+            <select
+              id="alert-status-filter"
+              value={filterStatus}
+              onChange={(e) => handleStatusChange(e.target.value as AlertStatusType | 'ALL')}
+              className="px-3 py-1.5 rounded-full border border-[#d4deda] text-xs font-bold text-[#253835] bg-[#f8faf9] focus:outline-none focus:border-[#334d4a]"
             >
-              {sev}
-            </button>
-          ))}
+              <option value="ALL">ALL STATUSES</option>
+              <option value="UNREVIEWED">UNREVIEWED</option>
+              <option value="CONFIRMED">CONFIRMED</option>
+              <option value="MITIGATED">MITIGATED</option>
+              <option value="DISMISSED">DISMISSED</option>
+            </select>
+          </div>
         </div>
 
-        {selectedIds.length > 0 && (
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold text-[#334d4a]">
-              {selectedIds.length} items selected
-            </span>
-            <button
-              onClick={handleBulkMitigate}
-              className="bg-[#d49b28] hover:bg-[#b8821a] text-white px-4 py-1.5 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-1.5"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Bulk Confirm & Mitigate</span>
-            </button>
+        <div className="flex flex-wrap justify-between items-center gap-3">
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Severity filter">
+            {(['ALL', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] as const).map((sev) => (
+              <button
+                key={sev}
+                onClick={() => handleSeverityChange(sev)}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-bold border-none cursor-pointer transition-all ${
+                  filterSeverity === sev
+                    ? 'bg-[#334d4a] text-white'
+                    : 'bg-[#f0f5f3] text-[#6c8582] hover:text-[#253835]'
+                }`}
+              >
+                {sev}
+              </button>
+            ))}
           </div>
-        )}
+
+          {selectedIds.length > 0 && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold text-[#334d4a]">
+                {selectedIds.length} selected
+              </span>
+              <button
+                onClick={handleBulkConfirm}
+                disabled={bulkBusy || !permissions.canTriageAlerts}
+                className="bg-[#d49b28] hover:bg-[#b8821a] text-white px-4 py-1.5 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>{bulkBusy ? 'Updating...' : 'Confirm Selected'}</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Anomaly Console Table */}
-      <div className="bg-white rounded-[32px] p-6 border border-[#d4deda] shadow-sm">
+      {/* Mutation / Authorization / Conflict Error Banner */}
+      {mutationError && (
+        <div
+          role="alert"
+          className="bg-[#fde8e8] border border-[#f8b4b4] text-[#a61b1b] px-4 py-3 rounded-2xl text-xs flex flex-wrap justify-between items-center gap-2"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span className="font-semibold">{mutationError}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => void reload()}
+              className="px-3 py-1 rounded-full bg-[#a61b1b] text-white text-[11px] font-bold border-none cursor-pointer"
+            >
+              Reload Alerts
+            </button>
+            <button
+              onClick={clearMutationError}
+              className="text-[11px] font-bold bg-transparent border-none text-[#a61b1b] cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Alerts Table */}
+      <div className="bg-white rounded-2xl p-6 border border-[#d4deda] shadow-xs">
         <div className="overflow-x-auto">
-          {filtered.length === 0 ? (
+          {loading && alerts.length === 0 ? (
+            <div className="py-12 px-4 text-center text-xs font-semibold text-[#6c8582] flex flex-col items-center gap-2">
+              <Loader2 className="w-6 h-6 animate-spin text-[#334d4a]" />
+              <span>Loading persisted alerts from Supabase...</span>
+            </div>
+          ) : alerts.length === 0 && (offline || connectionState === 'error') ? (
+            <div className="py-12 px-4 text-center bg-[#fdf3e1]/50 rounded-2xl border border-[#f0cf8e]">
+              {offline ? (
+                <WifiOff className="w-8 h-8 text-[#8a5d0b] mx-auto mb-2" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="w-8 h-8 text-[#a61b1b] mx-auto mb-2" aria-hidden="true" />
+              )}
+              <p className="text-xs font-bold text-[#253835] m-0">
+                {offline ? 'Alerts Service Offline' : 'Failed to Load Alerts'}
+              </p>
+              <p className="text-[11px] text-[#6c8582] mt-1 m-0">
+                {error || 'Unable to query public.alerts.'}
+              </p>
+            </div>
+          ) : alerts.length === 0 ? (
             <div className="py-12 px-4 text-center bg-[#f8faf9] rounded-2xl border border-dashed border-[#c2d1cc]">
               <ShieldCheck className="w-8 h-8 text-[#2d9d78] mx-auto mb-2 opacity-70" />
               <p className="text-xs font-bold text-[#334d4a] m-0">No Security Alerts Found</p>
               <p className="text-[11px] text-[#6c8582] mt-1 m-0">
-                There are no alerts in database matching the severity filter '{filterSeverity}'.
+                No persisted alerts match severity &apos;{filterSeverity}&apos;, status &apos;{filterStatus}&apos;
+                {debouncedSearch ? `, search "${debouncedSearch}"` : ''}.
               </p>
             </div>
           ) : (
@@ -165,9 +442,10 @@ export const AlertsConsoleView: React.FC<AlertsConsoleViewProps> = ({
                   <th className="py-3 px-3 text-left w-8">
                     <button
                       onClick={toggleSelectAll}
+                      aria-label="Select all visible alerts"
                       className="border-none bg-transparent cursor-pointer text-[#334d4a]"
                     >
-                      {selectedIds.length === filtered.length && filtered.length > 0 ? (
+                      {selectedIds.length === alerts.length && alerts.length > 0 ? (
                         <CheckSquare className="w-4 h-4 text-[#d49b28]" />
                       ) : (
                         <Square className="w-4 h-4 text-[#9cb1ae]" />
@@ -178,25 +456,34 @@ export const AlertsConsoleView: React.FC<AlertsConsoleViewProps> = ({
                     SEVERITY
                   </th>
                   <th className="text-left py-3 px-3 text-[10px] font-bold text-[#6c8582] uppercase">
-                    EVENT & VECTOR
+                    EVENT &amp; RULE
                   </th>
                   <th className="text-left py-3 px-3 text-[10px] font-bold text-[#6c8582] uppercase">
-                    SOURCE IP
+                    SOURCE → TARGET
                   </th>
                   <th className="text-left py-3 px-3 text-[10px] font-bold text-[#6c8582] uppercase">
-                    TARGET ASSET
+                    TIME
                   </th>
                   <th className="text-left py-3 px-3 text-[10px] font-bold text-[#6c8582] uppercase">
                     STATUS
                   </th>
                   <th className="text-right py-3 px-3 text-[10px] font-bold text-[#6c8582] uppercase">
-                    ACTION
+                    ACTIONS
                   </th>
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((item) => {
+                {alerts.map((item) => {
                   const isSelected = selectedIds.includes(item.id);
+                  const isBusy = updatingAlertId === item.id;
+                  const sevMeta = getAccessibleSeverityMeta(item.severity);
+                  const quickLabel =
+                    item.status === 'UNREVIEWED'
+                      ? 'Confirm'
+                      : item.status === 'CONFIRMED'
+                      ? 'Mitigate'
+                      : 'Reopen';
+
                   return (
                     <tr
                       key={item.id}
@@ -204,9 +491,10 @@ export const AlertsConsoleView: React.FC<AlertsConsoleViewProps> = ({
                         isSelected ? 'bg-[#f0f5f3]' : 'hover:bg-[#f0f5f3]/60'
                       }`}
                     >
-                      <td className="py-3.5 px-3">
+                      <td className="py-3 px-3">
                         <button
                           onClick={() => toggleSelect(item.id)}
+                          aria-label={`Select alert ${item.event}`}
                           className="border-none bg-transparent cursor-pointer text-[#334d4a]"
                         >
                           {isSelected ? (
@@ -216,62 +504,61 @@ export const AlertsConsoleView: React.FC<AlertsConsoleViewProps> = ({
                           )}
                         </button>
                       </td>
-                      <td className="py-3.5 px-3">
+                      <td className="py-3 px-3">
                         <span
-                          className={`text-[10px] font-extrabold px-2.5 py-1 rounded-full uppercase inline-block ${
-                            item.severity === 'CRITICAL'
-                              ? 'bg-[#fde8e8] text-[#d94b4b]'
-                              : item.severity === 'HIGH'
-                              ? 'bg-[#fdf3e1] text-[#b8821a]'
-                              : 'bg-[#e3f2fd] text-[#1976d2]'
-                          }`}
+                          aria-label={sevMeta.ariaLabel}
+                          className={`text-[10px] font-extrabold px-2.5 py-1 rounded-full uppercase inline-block ${sevMeta.badgeClass}`}
                         >
-                          {item.severity}
+                          {sevMeta.label}
                         </span>
                       </td>
-                      <td className="py-3.5 px-3">
+                      <td className="py-3 px-3">
                         <b className="block text-[#253835] font-bold">{item.event}</b>
                         <small className="text-[#6c8582] text-[10px] block">
-                          {item.attackVector || 'Network Spike'}
+                          {item.ruleId ? `${item.ruleId} · ` : ''}
+                          {item.attackVector || 'Unclassified vector'}
                         </small>
                       </td>
-                      <td className="py-3.5 px-3 font-mono-code font-bold text-[#334d4a]">
-                        {item.ip}
+                      <td className="py-3 px-3 font-mono-code text-[11px] text-[#334d4a]">
+                        <div>
+                          {item.ip}
+                          {item.destIp ? ` → ${item.destIp}` : ''}
+                        </div>
+                        <small className="text-[#6c8582] text-[10px]">{item.asset}</small>
                       </td>
-                      <td className="py-3.5 px-3 font-mono-code text-[#6c8582]">
-                        {item.asset}
+                      <td className="py-3 px-3 font-mono-code text-[11px] text-[#6c8582]">
+                        {item.timestamp}
                       </td>
-                      <td className="py-3.5 px-3">
+                      <td className="py-3 px-3">
                         <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                            item.status === 'CONFIRMED' || item.status === 'MITIGATED'
+                          className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full inline-block ${
+                            item.status === 'MITIGATED'
                               ? 'bg-[#e8f5e9] text-[#2d9d78]'
+                              : item.status === 'CONFIRMED'
+                              ? 'bg-[#fdf3e1] text-[#b8821a]'
+                              : item.status === 'DISMISSED'
+                              ? 'bg-[#edf2f0] text-[#6c8582]'
                               : 'bg-[#dce3e0] text-[#334d4a]'
                           }`}
                         >
-                          {item.status}
+                          {item.status} · v{item.version ?? 1}
                         </span>
                       </td>
-                      <td className="py-3.5 px-3 text-right">
+                      <td className="py-3 px-3 text-right">
                         <div className="flex items-center justify-end gap-2">
                           <button
-                            onClick={() => setSelectedAlertForDetail(item)}
+                            onClick={() => handleOpenDetail(item)}
                             className="text-xs font-bold py-1.5 px-3 rounded-full border border-[#d4deda] hover:bg-[#f0f5f3] text-[#334d4a] bg-white cursor-pointer flex items-center gap-1 transition-all"
                           >
                             <Eye className="w-3.5 h-3.5 text-[#d49b28]" />
                             <span>Details</span>
                           </button>
                           <button
-                            onClick={() => onReviewAnomaly(item.id)}
-                            className={`text-xs font-bold py-1.5 px-4 rounded-full border-none cursor-pointer transition-all ${
-                              item.status === 'CONFIRMED' || item.status === 'MITIGATED'
-                                ? 'bg-[#2d9d78] text-white'
-                                : 'bg-[#d49b28] hover:bg-[#b8821a] text-white'
-                            }`}
+                            onClick={() => void handleQuickRowAction(item)}
+                            disabled={isBusy || !permissions.canTriageAlerts}
+                            className="text-xs font-bold py-1.5 px-3.5 rounded-full border-none cursor-pointer bg-[#d49b28] hover:bg-[#b8821a] text-white disabled:opacity-50 transition-all"
                           >
-                            {item.status === 'CONFIRMED' || item.status === 'MITIGATED'
-                              ? 'Mitigated'
-                              : 'Triage'}
+                            {isBusy ? 'Saving...' : quickLabel}
                           </button>
                         </div>
                       </td>
@@ -282,14 +569,46 @@ export const AlertsConsoleView: React.FC<AlertsConsoleViewProps> = ({
             </table>
           )}
         </div>
+
+        {/* Pagination Controls */}
+        <div className="mt-4 pt-4 border-t border-[#edf2f0] flex flex-wrap justify-between items-center gap-3 text-xs text-[#6c8582]">
+          <div>
+            Page <b className="text-[#253835]">{page}</b>
+            {totalPages ? ` of ${totalPages}` : ''} · Showing{' '}
+            <b className="text-[#253835]">{alerts.length}</b>
+            {totalCount !== null ? ` of ${totalCount} persisted alerts` : ' alerts'}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={page <= 1 || loading}
+              className="px-3 py-1.5 rounded-full border border-[#d4deda] bg-white text-[#334d4a] font-bold text-xs cursor-pointer flex items-center gap-1 disabled:opacity-40"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" /> Prev
+            </button>
+            <button
+              onClick={() => setPage((p) => p + 1)}
+              disabled={!hasMore || loading}
+              className="px-3 py-1.5 rounded-full border border-[#d4deda] bg-white text-[#334d4a] font-bold text-xs cursor-pointer flex items-center gap-1 disabled:opacity-40"
+            >
+              Next <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
       </div>
 
-      {/* Alert Detail Drawer with AI Security Analysis */}
+      {/* Alert Detail Drawer */}
       <AlertDetailDrawer
-        alert={selectedAlertForDetail}
-        onClose={() => setSelectedAlertForDetail(null)}
-        onReviewAlert={onReviewAnomaly}
+        alert={activeDetailAlert}
+        onClose={() => {
+          setSelectedAlertId(null);
+          setSelectedAlertFallback(null);
+        }}
+        onTransitionStatus={handleTransition}
+        onAlertUpdated={(updated) => setSelectedAlertFallback(updated)}
+        onReloadAlerts={() => void reload()}
         onTriggerToast={onTriggerToast}
+        client={client}
       />
     </div>
   );

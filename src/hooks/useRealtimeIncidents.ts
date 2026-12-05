@@ -1,6 +1,12 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { CyberIncident, IncidentStatusType, SeverityLevel } from '../types';
+import {
+  classifySupabaseError,
+  RealtimeConnectionState,
+  SupabaseClientLike,
+} from '../lib/realtimeStream';
+import { useRealtimeController } from './useRealtimeController';
 
 export interface NotificationRecord {
   id: string;
@@ -12,340 +18,377 @@ export interface NotificationRecord {
   created_at: string;
 }
 
-export const INITIAL_MOCK_INCIDENTS: CyberIncident[] = [
-  {
-    id: 'INC-8F4A2190',
-    title: 'Multi-Vector TCP SYN & Port Probe Surge',
-    severity: 'CRITICAL',
-    status: 'OPEN',
-    source_ip: '192.168.1.105',
-    target_asset: 'edge-api-01 (Port 443)',
-    attack_vector: 'DDoS / Port Scanning',
-    confidence: 94,
-    risk_score: 88,
-    summary: 'Correlated 14 network anomalies across SYN floods and high-risk port probes targeting perimeter API nodes.',
-    assigned_to: 'Sarah Chen (SOC Lead)',
-    rule_ids: ['RL-2001', 'RL-2002', 'RL-2003', 'RL-2005'],
-    alert_count: 14,
-    evidence_summary: 'Observed 12,000 pps TCP SYN surge targeting port 443 | Port scan probe across ports 4444, 3389, 23 | Abnormal outbound response volume 180KB',
-    related_alerts: [
-      {
-        id: 'alt-101',
-        rule_id: 'RL-2002',
-        rule_name: 'Possible SYN Flood',
-        severity: 'CRITICAL',
-        confidence: 94,
-        source_ip: '192.168.1.105',
-        destination_ip: '10.0.0.1',
-        evidence: 'TCP SYN flood pattern identified. SYN count: 1240, TCP flags: syn',
-        timestamp: '2026-10-03T16:30:00Z',
-      },
-      {
-        id: 'alt-102',
-        rule_id: 'RL-2003',
-        rule_name: 'Port Scanning',
-        severity: 'HIGH',
-        confidence: 88,
-        source_ip: '192.168.1.105',
-        destination_ip: '10.0.0.1',
-        evidence: 'Source IP probed 12 distinct destination ports ([22, 80, 443, 3389, 4444])',
-        timestamp: '2026-10-03T16:31:15Z',
-      },
-      {
-        id: 'alt-103',
-        rule_id: 'RL-2005',
-        rule_name: 'Suspicious Destination Port',
-        severity: 'HIGH',
-        confidence: 85,
-        source_ip: '192.168.1.105',
-        destination_ip: '10.0.0.1',
-        evidence: 'Connection attempt targeting known high-risk suspicious port 4444',
-        timestamp: '2026-10-03T16:32:04Z',
-      },
-    ],
-    first_seen_at: '2026-10-03T16:30:00Z',
-    last_seen_at: '2026-10-03T16:32:04Z',
-    created_at: '2026-10-03T16:30:00Z',
-    updated_at: '2026-10-03T16:32:04Z',
-  },
-  {
-    id: 'INC-3B7D0145',
-    title: 'Repeated Authentication Failures & Credential Stuffing',
-    severity: 'HIGH',
-    status: 'INVESTIGATING',
-    source_ip: '172.16.0.44',
-    target_asset: 'auth-gateway-01 (Port 443)',
-    attack_vector: 'Credential Stuffing',
-    confidence: 86,
-    risk_score: 68,
-    summary: 'Detected 48 failed connection/authentication events within 3 minutes targeting primary OAuth gateway.',
-    assigned_to: 'Alex Mercer (Senior Threat Hunter)',
-    rule_ids: ['RL-2004', 'RL-2006'],
-    alert_count: 8,
-    evidence_summary: '48 consecutive HTTP 401 Unauthorized responses from auth-gateway-01 | 18 repeated connection attempts within 60s',
-    related_alerts: [
-      {
-        id: 'alt-201',
-        rule_id: 'RL-2004',
-        rule_name: 'Repeated Failed Connections',
-        severity: 'HIGH',
-        confidence: 86,
-        source_ip: '172.16.0.44',
-        destination_ip: '10.0.0.2',
-        evidence: 'Observed 48 failed connection/authentication events, exceeding threshold of 5 failures.',
-        timestamp: '2026-10-03T16:15:00Z',
-      },
-      {
-        id: 'alt-202',
-        rule_id: 'RL-2006',
-        rule_name: 'Repeated Connection Attempts',
-        severity: 'MEDIUM',
-        confidence: 80,
-        source_ip: '172.16.0.44',
-        destination_ip: '10.0.0.2',
-        evidence: 'Observed 18 connection attempts from 172.16.0.44 targeting asset auth-gateway-01.',
-        timestamp: '2026-10-03T16:16:10Z',
-      },
-    ],
-    first_seen_at: '2026-10-03T16:15:00Z',
-    last_seen_at: '2026-10-03T16:16:10Z',
-    created_at: '2026-10-03T16:15:00Z',
-    updated_at: '2026-10-03T16:16:10Z',
-  },
-  {
-    id: 'INC-9E11C402',
-    title: 'Abnormal Outbound Data Transfer & Potential Exfiltration',
-    severity: 'HIGH',
-    status: 'ACKNOWLEDGED',
-    source_ip: '10.0.0.15',
-    target_asset: 'db-cluster-primary (Port 5432)',
-    attack_vector: 'Data Exfiltration / Anomaly',
-    confidence: 82,
-    risk_score: 72,
-    summary: 'High-volume outbound payload transfer exceeding baseline threshold detected from internal database server.',
-    assigned_to: 'Elena Rostova (Incident Responder)',
-    rule_ids: ['RL-2007'],
-    alert_count: 5,
-    evidence_summary: 'Outbound byte transfer of 450,000 bytes exceeded normal baseline threshold of 100,000 bytes.',
-    related_alerts: [
-      {
-        id: 'alt-301',
-        rule_id: 'RL-2007',
-        rule_name: 'Abnormal Outbound Traffic',
-        severity: 'HIGH',
-        confidence: 82,
-        source_ip: '10.0.0.15',
-        destination_ip: '198.51.100.4',
-        evidence: 'Outbound byte transfer of 450,000 bytes exceeded normal baseline threshold of 100,000 bytes.',
-        timestamp: '2026-10-03T15:45:00Z',
-      },
-    ],
-    first_seen_at: '2026-10-03T15:45:00Z',
-    last_seen_at: '2026-10-03T15:48:20Z',
-    created_at: '2026-10-03T15:45:00Z',
-    updated_at: '2026-10-03T15:48:20Z',
-  },
-  {
-    id: 'INC-1A90F882',
-    title: 'Internal Subnet Scanning Attempt',
-    severity: 'MEDIUM',
-    status: 'CONTAINED',
-    source_ip: '192.168.1.88',
-    target_asset: 'bastion-ssh-01 (Port 22)',
-    attack_vector: 'Reconnaissance',
-    confidence: 78,
-    risk_score: 42,
-    summary: 'Internal workstation probing management ports across management VLAN.',
-    assigned_to: 'Marcus Vance (SecOps Engineer)',
-    rule_ids: ['RL-2003'],
-    alert_count: 3,
-    evidence_summary: 'Port scan probe across internal management interfaces',
-    related_alerts: [],
-    first_seen_at: '2026-10-03T14:10:00Z',
-    last_seen_at: '2026-10-03T14:15:00Z',
-    created_at: '2026-10-03T14:10:00Z',
-    updated_at: '2026-10-03T14:15:00Z',
-  },
-];
+export interface IncidentsFilter {
+  status?: string;
+  severity?: string;
+  search?: string;
+}
 
-export function useRealtimeIncidents() {
-  const [incidents, setIncidents] = useState<CyberIncident[]>([]);
-  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [isLive, setIsLive] = useState(false);
+export interface UseRealtimeIncidentsOptions {
+  enabled?: boolean;
+  includeNotifications?: boolean;
+  page?: number;
+  pageSize?: number;
+  notificationsPageSize?: number;
+  filters?: IncidentsFilter;
+  client?: SupabaseClientLike | null;
+}
 
-  const fetchIncidents = useCallback(async () => {
-    if (!supabase) {
-      setLoading(false);
-      return;
+export function normalizeIncidentRecord(row: Record<string, any>): CyberIncident {
+  return {
+    id: String(row.id || row.incident_id || ''),
+    alert_id: row.alert_id,
+    title: row.title || row.summary || 'Security Incident',
+    severity: (row.severity || 'MEDIUM') as SeverityLevel,
+    status: (row.status || 'OPEN') as IncidentStatusType,
+    source_ip: row.source_ip || row.ip || '0.0.0.0',
+    target_asset: row.target_asset || row.asset || 'internal-asset',
+    attack_vector: row.attack_vector || row.attackVector || 'Network Spike',
+    confidence: typeof row.confidence === 'number' ? row.confidence : 80,
+    risk_score:
+      typeof row.risk_score === 'number'
+        ? row.risk_score
+        : row.severity === 'CRITICAL'
+        ? 88
+        : row.severity === 'HIGH'
+        ? 68
+        : 45,
+    summary: row.summary || row.payload_snippet || '',
+    assigned_to: row.assigned_to || 'Unassigned',
+    rule_ids: Array.isArray(row.rule_ids) ? row.rule_ids : ['RL-2001'],
+    alert_count: typeof row.alert_count === 'number' ? row.alert_count : 1,
+    evidence_summary: row.evidence_summary || row.summary || '',
+    related_alerts: Array.isArray(row.related_alerts) ? row.related_alerts : [],
+    first_seen_at: row.first_seen_at || row.created_at || new Date(0).toISOString(),
+    last_seen_at: row.last_seen_at || row.updated_at || new Date(0).toISOString(),
+    created_at: row.created_at || new Date(0).toISOString(),
+    updated_at: row.updated_at || row.created_at || new Date(0).toISOString(),
+  };
+}
+
+export function normalizeNotificationRecord(row: Record<string, any>): NotificationRecord {
+  return {
+    id: String(row.id || ''),
+    title: String(row.title || 'Security Notification'),
+    message: String(row.message || ''),
+    severity: (row.severity || 'INFO') as NotificationRecord['severity'],
+    is_read: Boolean(row.is_read),
+    link: row.link,
+    created_at: row.created_at || new Date(0).toISOString(),
+  };
+}
+
+function matchesIncidentFilter(item: CyberIncident, filters?: IncidentsFilter): boolean {
+  if (!filters) return true;
+  if (
+    filters.status &&
+    filters.status !== 'ALL' &&
+    item.status.toUpperCase() !== filters.status.toUpperCase()
+  ) {
+    return false;
+  }
+  if (
+    filters.severity &&
+    filters.severity !== 'ALL' &&
+    item.severity.toUpperCase() !== filters.severity.toUpperCase()
+  ) {
+    return false;
+  }
+  if (filters.search && filters.search.trim()) {
+    const q = filters.search.trim().toLowerCase();
+    const hit =
+      item.title.toLowerCase().includes(q) ||
+      item.id.toLowerCase().includes(q) ||
+      item.source_ip.toLowerCase().includes(q) ||
+      item.target_asset.toLowerCase().includes(q);
+    if (!hit) return false;
+  }
+  return true;
+}
+
+function applyIncidentQueryFilters(query: any, filters?: IncidentsFilter): any {
+  if (!filters) return query;
+  let q = query;
+  if (filters.status && filters.status !== 'ALL') {
+    q = q.eq('status', filters.status);
+  }
+  if (filters.severity && filters.severity !== 'ALL') {
+    q = q.eq('severity', filters.severity);
+  }
+  if (filters.search && filters.search.trim()) {
+    const term = filters.search.trim().replace(/[,%()]/g, '');
+    if (term) {
+      q = q.or(`title.ilike.%${term}%,source_ip.ilike.%${term}%,target_asset.ilike.%${term}%`);
     }
+  }
+  return q;
+}
 
-    try {
-      setLoading(true);
-      setError(null);
+function combineStates(states: RealtimeConnectionState[]): RealtimeConnectionState {
+  if (states.length === 0) return 'connected';
+  if (states.includes('offline')) return 'offline';
+  if (states.includes('error')) return 'error';
+  if (states.includes('reconnecting')) return 'reconnecting';
+  if (states.includes('loading')) return 'loading';
+  if (states.includes('stale')) return 'stale';
+  return 'connected';
+}
 
-      const [incRes, notifRes] = await Promise.all([
-        supabase
-          .from('incidents')
-          .select('*')
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('notifications')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .limit(20),
-      ]);
+export function useRealtimeIncidents(options: UseRealtimeIncidentsOptions = {}) {
+  const {
+    enabled = true,
+    includeNotifications = true,
+    page = 1,
+    pageSize = 30,
+    notificationsPageSize = 20,
+    filters,
+    client = supabase,
+  } = options;
 
-      if (incRes.data) {
-        const mappedIncidents: CyberIncident[] = incRes.data.map((row: any) => ({
-          id: row.id || row.incident_id || `INC-${Date.now()}`,
-          alert_id: row.alert_id,
-          title: row.title || row.summary || 'Security Incident',
-          severity: (row.severity || 'MEDIUM') as SeverityLevel,
-          status: (row.status || 'OPEN') as IncidentStatusType,
-          source_ip: row.source_ip || row.ip || '0.0.0.0',
-          target_asset: row.target_asset || row.asset || 'internal-asset',
-          attack_vector: row.attack_vector || row.attackVector || 'Network Spike',
-          confidence: row.confidence || 80,
-          risk_score: row.risk_score || (row.severity === 'CRITICAL' ? 88 : row.severity === 'HIGH' ? 68 : 45),
-          summary: row.summary || row.payload_snippet || '',
-          assigned_to: row.assigned_to || 'Unassigned',
-          rule_ids: row.rule_ids || ['RL-2001'],
-          alert_count: row.alert_count || 1,
-          evidence_summary: row.evidence_summary || row.summary || '',
-          related_alerts: row.related_alerts || [],
-          first_seen_at: row.first_seen_at || row.created_at || new Date().toISOString(),
-          last_seen_at: row.last_seen_at || row.updated_at || new Date().toISOString(),
-          created_at: row.created_at || new Date().toISOString(),
-          updated_at: row.updated_at || new Date().toISOString(),
-        }));
-        setIncidents(mappedIncidents);
+  const [mutationError, setMutationError] = useState<string | null>(null);
+
+  const normalizedFilters = useMemo(
+    () => ({
+      status: filters?.status ?? 'ALL',
+      severity: filters?.severity ?? 'ALL',
+      search: filters?.search ?? '',
+    }),
+    [filters?.status, filters?.severity, filters?.search]
+  );
+
+  const incidentsStream = useRealtimeController<CyberIncident, IncidentsFilter>({
+    enabled,
+    client,
+    table: 'incidents',
+    orderBy: 'created_at',
+    resyncColumn: 'updated_at',
+    ascending: false,
+    page,
+    pageSize,
+    events: ['INSERT', 'UPDATE'],
+    filters: normalizedFilters,
+    normalize: normalizeIncidentRecord,
+    getId: (item) => item.id,
+    getTimestamp: (item) => item.updated_at || item.created_at,
+    matchesFilter: matchesIncidentFilter,
+    applyQueryFilters: applyIncidentQueryFilters,
+    channelPrefix: 'realtime:incidents',
+  });
+
+  const notificationsStream = useRealtimeController<NotificationRecord>({
+    enabled: enabled && includeNotifications,
+    client,
+    table: 'notifications',
+    orderBy: 'created_at',
+    resyncColumn: 'created_at',
+    ascending: false,
+    page: 1,
+    pageSize: notificationsPageSize,
+    events: ['INSERT', 'UPDATE'],
+    normalize: normalizeNotificationRecord,
+    getId: (item) => item.id,
+    getTimestamp: (item) => item.created_at,
+    channelPrefix: 'realtime:notifications',
+  });
+
+  const activeStreams = [
+    ...(enabled ? [incidentsStream] : []),
+    ...(enabled && includeNotifications ? [notificationsStream] : []),
+  ];
+
+  const connectionState = combineStates(activeStreams.map((s) => s.connectionState));
+  const loading = activeStreams.some((s) => s.loading);
+  const connected = activeStreams.length > 0 && activeStreams.every((s) => s.connected);
+  const reconnecting = activeStreams.some((s) => s.reconnecting);
+  const offline = activeStreams.some((s) => s.offline);
+  const stale = activeStreams.some((s) => s.stale);
+  const error =
+    mutationError || activeStreams.map((s) => s.error).find(Boolean) || null;
+
+  const updateIncidentStatus = useCallback(
+    async (
+      incidentId: string,
+      newStatus: IncidentStatusType
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const previous = incidentsStream.items;
+      setMutationError(null);
+      const updatedAt = new Date().toISOString();
+
+      incidentsStream.applyLocalMutation((prev) =>
+        prev.map((inc) =>
+          inc.id === incidentId ? { ...inc, status: newStatus, updated_at: updatedAt } : inc
+        )
+      );
+
+      if (!client) {
+        const msg = 'Cannot update incident status while Supabase client is offline.';
+        incidentsStream.applyLocalMutation(() => previous);
+        setMutationError(msg);
+        return { ok: false, error: msg };
       }
 
-      if (notifRes.data) {
-        setNotifications(notifRes.data as NotificationRecord[]);
-      }
-    } catch (err: any) {
-      console.warn('[useRealtimeIncidents] Fetch error:', err.message);
-      setError(err.message || 'Failed to load incidents');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const updateIncidentStatus = async (incidentId: string, newStatus: IncidentStatusType) => {
-    setIncidents((prev) =>
-      prev.map((inc) =>
-        inc.id === incidentId
-          ? { ...inc, status: newStatus, updated_at: new Date().toISOString() }
-          : inc
-      )
-    );
-
-    if (supabase) {
       try {
-        await supabase
+        const { data, error: updateErr } = await client
           .from('incidents')
           .update({
             status: newStatus,
-            updated_at: new Date().toISOString(),
+            updated_at: updatedAt,
           })
-          .eq('id', incidentId);
-      } catch (err: any) {
-        console.warn('[useRealtimeIncidents] Status update failed:', err);
+          .eq('id', incidentId)
+          .select();
+
+        if (updateErr) throw updateErr;
+        if (!data || data.length === 0) {
+          throw new Error('Incident status update blocked by Row Level Security or record not found.');
+        }
+
+        const normalized = normalizeIncidentRecord(data[0]);
+        incidentsStream.applyLocalMutation((prev) =>
+          prev
+            .map((inc) => (inc.id === normalized.id ? normalized : inc))
+            .filter((inc) => matchesIncidentFilter(inc, normalizedFilters))
+        );
+        return { ok: true };
+      } catch (err) {
+        const classified = classifySupabaseError(err);
+        incidentsStream.applyLocalMutation(() => previous);
+        setMutationError(classified.message);
+        return { ok: false, error: classified.message };
       }
-    }
-  };
+    },
+    [client, normalizedFilters, incidentsStream.items, incidentsStream.applyLocalMutation]
+  );
 
-  const assignAnalyst = async (incidentId: string, analystName: string) => {
-    setIncidents((prev) =>
-      prev.map((inc) =>
-        inc.id === incidentId
-          ? { ...inc, assigned_to: analystName, updated_at: new Date().toISOString() }
-          : inc
-      )
-    );
+  const assignAnalyst = useCallback(
+    async (
+      incidentId: string,
+      analystName: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const previous = incidentsStream.items;
+      setMutationError(null);
+      const updatedAt = new Date().toISOString();
 
-    if (supabase) {
+      incidentsStream.applyLocalMutation((prev) =>
+        prev.map((inc) =>
+          inc.id === incidentId
+            ? { ...inc, assigned_to: analystName, updated_at: updatedAt }
+            : inc
+        )
+      );
+
+      if (!client) {
+        const msg = 'Cannot assign analyst while Supabase client is offline.';
+        incidentsStream.applyLocalMutation(() => previous);
+        setMutationError(msg);
+        return { ok: false, error: msg };
+      }
+
       try {
-        await supabase
+        const { data, error: updateErr } = await client
           .from('incidents')
           .update({
             assigned_to: analystName,
-            updated_at: new Date().toISOString(),
+            updated_at: updatedAt,
           })
-          .eq('id', incidentId);
-      } catch (err: any) {
-        console.warn('[useRealtimeIncidents] Analyst assignment failed:', err);
-      }
-    }
-  };
+          .eq('id', incidentId)
+          .select();
 
-  useEffect(() => {
-    fetchIncidents();
-
-    if (!supabase) {
-      setIsLive(false);
-      return;
-    }
-
-    const channel = supabase
-      .channel('realtime:incidents_and_notifications')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'incidents' },
-        (payload) => {
-          if (payload.eventType === 'INSERT') {
-            const raw = payload.new;
-            const newInc: CyberIncident = {
-              id: raw.id,
-              title: raw.title || 'Security Incident',
-              severity: raw.severity || 'MEDIUM',
-              status: raw.status || 'OPEN',
-              source_ip: raw.source_ip || '0.0.0.0',
-              target_asset: raw.target_asset || 'unknown',
-              attack_vector: raw.attack_vector || 'Intrusion',
-              confidence: raw.confidence || 80,
-              risk_score: raw.risk_score || 65,
-              assigned_to: raw.assigned_to || 'Unassigned',
-              first_seen_at: raw.first_seen_at || new Date().toISOString(),
-              last_seen_at: raw.last_seen_at || new Date().toISOString(),
-              created_at: raw.created_at || new Date().toISOString(),
-              updated_at: raw.updated_at || new Date().toISOString(),
-            };
-            setIncidents((prev) => [newInc, ...prev.filter((i) => i.id !== newInc.id)]);
-          } else if (payload.eventType === 'UPDATE') {
-            const raw = payload.new;
-            setIncidents((prev) =>
-              prev.map((i) => (i.id === raw.id ? { ...i, ...raw } : i))
-            );
-          } else if (payload.eventType === 'DELETE') {
-            const oldId = String(payload.old?.id);
-            setIncidents((prev) => prev.filter((i) => i.id !== oldId));
-          }
+        if (updateErr) throw updateErr;
+        if (!data || data.length === 0) {
+          throw new Error('Analyst assignment blocked by Row Level Security or record not found.');
         }
-      )
-      .subscribe((status) => {
-        setIsLive(status === 'SUBSCRIBED');
-      });
 
-    return () => {
-      if (supabase && channel) {
-        supabase.removeChannel(channel);
+        const normalized = normalizeIncidentRecord(data[0]);
+        incidentsStream.applyLocalMutation((prev) =>
+          prev.map((inc) => (inc.id === normalized.id ? normalized : inc))
+        );
+        return { ok: true };
+      } catch (err) {
+        const classified = classifySupabaseError(err);
+        incidentsStream.applyLocalMutation(() => previous);
+        setMutationError(classified.message);
+        return { ok: false, error: classified.message };
       }
-    };
-  }, [fetchIncidents]);
+    },
+    [client, incidentsStream.items, incidentsStream.applyLocalMutation]
+  );
+
+  const markNotificationRead = useCallback(
+    async (notificationId: string): Promise<{ ok: boolean; error?: string }> => {
+      const previous = notificationsStream.items;
+      setMutationError(null);
+
+      notificationsStream.applyLocalMutation((prev) =>
+        prev.map((n) => (n.id === notificationId ? { ...n, is_read: true } : n))
+      );
+
+      if (!client) {
+        const msg = 'Cannot mark notification read while Supabase client is offline.';
+        notificationsStream.applyLocalMutation(() => previous);
+        setMutationError(msg);
+        return { ok: false, error: msg };
+      }
+
+      try {
+        const { data, error: updateErr } = await client
+          .from('notifications')
+          .update({ is_read: true })
+          .eq('id', notificationId)
+          .select();
+
+        if (updateErr) throw updateErr;
+        if (!data || data.length === 0) {
+          throw new Error('Notification update blocked by Row Level Security or record not found.');
+        }
+        return { ok: true };
+      } catch (err) {
+        const classified = classifySupabaseError(err);
+        notificationsStream.applyLocalMutation(() => previous);
+        setMutationError(classified.message);
+        return { ok: false, error: classified.message };
+      }
+    },
+    [client, notificationsStream.items, notificationsStream.applyLocalMutation]
+  );
+
+  const setIncidents = useCallback(
+    (updater: CyberIncident[] | ((prev: CyberIncident[]) => CyberIncident[])) => {
+      if (typeof updater === 'function') {
+        incidentsStream.applyLocalMutation(updater);
+      } else {
+        incidentsStream.applyLocalMutation(() => updater);
+      }
+    },
+    [incidentsStream.applyLocalMutation]
+  );
+
+  const reload = useCallback(async () => {
+    setMutationError(null);
+    await Promise.all([
+      incidentsStream.reload(),
+      ...(includeNotifications ? [notificationsStream.reload()] : []),
+    ]);
+  }, [includeNotifications, incidentsStream.reload, notificationsStream.reload]);
 
   return {
-    incidents,
+    incidents: incidentsStream.items,
     setIncidents,
-    notifications,
+    notifications: notificationsStream.items,
     loading,
+    connected,
+    reconnecting,
+    offline,
+    stale,
     error,
-    isLive,
-    reload: fetchIncidents,
+    connectionState,
+    isLive: connected,
+    lastSyncedAt: incidentsStream.lastSyncedAt || notificationsStream.lastSyncedAt,
+    pendingNewCount: incidentsStream.pendingNewCount,
+    totalCount: incidentsStream.totalCount,
+    hasMore: incidentsStream.hasMore,
+    reload,
     updateIncidentStatus,
     assignAnalyst,
+    markNotificationRead,
   };
 }

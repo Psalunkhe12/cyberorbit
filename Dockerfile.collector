@@ -1,0 +1,11 @@
+FROM python:3.12-slim
+WORKDIR /app
+
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN pip install --no-cache-dir -r backend/requirements.txt
+
+COPY backend ./backend
+COPY security-data ./security-data
+
+ENV PYTHONUNBUFFERED=1
+CMD ["python", "-m", "backend.collector.suricata_collector", "--watch"]

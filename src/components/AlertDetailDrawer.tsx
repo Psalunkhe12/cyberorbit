@@ -1,26 +1,54 @@
-import React, { useState } from 'react';
-import { AnomalyEvent, SeverityLevel } from '../types';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertStatusType,
+  AnomalyEvent,
+  SeverityLevel,
+} from '../types';
+import { supabase } from '../lib/supabase';
+import { authorizedFetch } from '../lib/apiClient';
 import { logAuditAction } from '../lib/auditLogger';
 import { useAuth } from '../context/AuthContext';
+import { SupabaseClientLike } from '../lib/realtimeStream';
+import {
+  AlertDetailContextData,
+  AlertTransitionResult,
+  createAlertNote,
+  executeAlertStatusTransition,
+  fetchAlertDetailContext,
+  getAllowedNextAlertStatuses,
+} from '../lib/alertWorkflow';
 import {
   X,
   Shield,
   Sparkles,
   AlertTriangle,
-  FileText,
   Activity,
   CheckCircle2,
   ListChecks,
   ShieldAlert,
   Loader2,
-  Terminal,
+  Clock,
+  Link2,
+  MessageSquare,
+  History,
+  Network,
+  RefreshCw,
+  Lock,
 } from 'lucide-react';
 
 interface AlertDetailDrawerProps {
   alert: AnomalyEvent | null;
   onClose: () => void;
-  onReviewAlert: (id: string) => void;
+  onReviewAlert?: (id: string) => void | Promise<unknown>;
+  onTransitionStatus?: (
+    alert: AnomalyEvent,
+    nextStatus: AlertStatusType,
+    reason?: string
+  ) => Promise<AlertTransitionResult>;
+  onAlertUpdated?: (updated: AnomalyEvent) => void;
+  onReloadAlerts?: () => void;
   onTriggerToast: (msg: string) => void;
+  client?: SupabaseClientLike | null;
 }
 
 export interface AISecurityAnalysis {
@@ -30,34 +58,192 @@ export interface AISecurityAnalysis {
   recommended_investigation_steps: string[];
   recommended_containment_options: string[];
   confidence: number;
+  similar_cases?: Array<{
+    id: string;
+    source_type: string;
+    source_id: string;
+    title: string;
+    content: string;
+    similarity: number;
+  }>;
 }
+
+const TRANSITION_LABELS: Record<AlertStatusType, string> = {
+  UNREVIEWED: 'Reopen (Unreviewed)',
+  CONFIRMED: 'Confirm Alert',
+  MITIGATED: 'Mark Mitigated',
+  DISMISSED: 'Dismiss Alert',
+};
+
+const TRANSITION_STYLES: Record<AlertStatusType, string> = {
+  UNREVIEWED: 'bg-[#f0f5f3] text-[#334d4a] border border-[#c2d1cc] hover:bg-[#dce3e0]',
+  CONFIRMED: 'bg-[#d49b28] text-white border-none hover:bg-[#b8821a]',
+  MITIGATED: 'bg-[#2d9d78] text-white border-none hover:bg-[#248263]',
+  DISMISSED: 'bg-[#6c8582] text-white border-none hover:bg-[#566b68]',
+};
 
 export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
   alert,
   onClose,
-  onReviewAlert,
+  onTransitionStatus,
+  onAlertUpdated,
+  onReloadAlerts,
   onTriggerToast,
+  client = supabase,
 }) => {
-  const { profile } = useAuth();
+  const { profile, permissions, role } = useAuth();
+
+  const [detailContext, setDetailContext] = useState<AlertDetailContextData | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
+
+  const [transitionReason, setTransitionReason] = useState('');
+  const [isTransitioning, setIsTransitioning] = useState(false);
+  const [transitionError, setTransitionError] = useState<string | null>(null);
+  const [isConflictError, setIsConflictError] = useState(false);
+
+  const [noteInput, setNoteInput] = useState('');
+  const [isSavingNote, setIsSavingNote] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
+
   const [analysis, setAnalysis] = useState<AISecurityAnalysis | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+
+  const loadContext = useCallback(async () => {
+    if (!alert) return;
+    setContextLoading(true);
+    try {
+      const ctx = await fetchAlertDetailContext({ client, alert });
+      setDetailContext(ctx);
+    } finally {
+      setContextLoading(false);
+    }
+  }, [alert, client]);
+
+  useEffect(() => {
+    if (!alert) {
+      setDetailContext(null);
+      setTransitionError(null);
+      setIsConflictError(false);
+      setNoteError(null);
+      setAnalysis(null);
+      setAnalysisError(null);
+      return;
+    }
+    setTransitionReason('');
+    setTransitionError(null);
+    setIsConflictError(false);
+    setNoteError(null);
+    setAnalysis(null);
+    setAnalysisError(null);
+    void loadContext();
+  }, [alert?.id, alert?.version, alert?.status, loadContext]);
 
   if (!alert) return null;
 
-  const handleGenerateAnalysis = async () => {
-    setIsGenerating(true);
-    setErrorMsg(null);
+  const currentVersion = alert.version ?? 1;
+  const allowedNextStatuses = getAllowedNextAlertStatuses(alert.status);
+
+  const handleTransitionClick = async (nextStatus: AlertStatusType) => {
+    if (!permissions.canTriageAlerts) {
+      setTransitionError(
+        `Unauthorized: Role '${role}' is read-only and cannot change alert status.`
+      );
+      return;
+    }
+
+    setIsTransitioning(true);
+    setTransitionError(null);
+    setIsConflictError(false);
 
     try {
-      const res = await fetch('/api/analyze-alert', {
+      const result: AlertTransitionResult = onTransitionStatus
+        ? await onTransitionStatus(alert, nextStatus, transitionReason)
+        : await executeAlertStatusTransition({
+            client,
+            alertId: alert.id,
+            currentStatus: alert.status,
+            newStatus: nextStatus,
+            expectedVersion: currentVersion,
+            reason: transitionReason,
+            actor: {
+              role,
+              email: profile?.email,
+              name: profile?.name,
+            },
+          });
+
+      if (!result.ok || !result.alert) {
+        setTransitionError(result.error || 'Failed to persist status transition.');
+        setIsConflictError(result.code === 'CONFLICT');
+        return;
+      }
+
+      setTransitionReason('');
+      onAlertUpdated?.(result.alert);
+      onTriggerToast(
+        `Alert ${alert.id} transitioned to ${result.alert.status} (v${result.alert.version ?? currentVersion + 1})`
+      );
+      await loadContext();
+    } finally {
+      setIsTransitioning(false);
+    }
+  };
+
+  const handleSaveNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!permissions.canTriageAlerts) {
+      setNoteError(`Unauthorized: Role '${role}' is read-only and cannot add investigation notes.`);
+      return;
+    }
+
+    setNoteError(null);
+    setIsSavingNote(true);
+    try {
+      const res = await createAlertNote({
+        client,
+        alertId: alert.id,
+        note: noteInput,
+        actor: {
+          role,
+          email: profile?.email,
+          name: profile?.name,
+        },
+      });
+
+      if (!res.ok || !res.note) {
+        setNoteError(res.error || 'Failed to persist investigation note.');
+        return;
+      }
+
+      setNoteInput('');
+      setDetailContext((prev) =>
+        prev ? { ...prev, notes: [res.note!, ...prev.notes] } : prev
+      );
+      onTriggerToast('Investigation note persisted to database');
+    } finally {
+      setIsSavingNote(false);
+    }
+  };
+
+  const handleGenerateAnalysis = async () => {
+    if (!permissions.canTriggerAIAnalysis) {
+      setAnalysisError(`Unauthorized: Role '${role}' cannot trigger AI security analysis.`);
+      return;
+    }
+
+    setIsGenerating(true);
+    setAnalysisError(null);
+
+    try {
+      const res = await authorizedFetch('/api/analyze-alert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ alert }),
       });
 
       if (!res.ok) {
-        throw new Error(`Server returned HTTP ${res.status}`);
+        throw new Error(`Analysis endpoint returned HTTP ${res.status}`);
       }
 
       const data: AISecurityAnalysis = await res.json();
@@ -67,38 +253,17 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
         action: 'AI_ANALYSIS_GENERATED',
         entity: alert.id,
         old_value: null,
-        new_value: { confidence: data.confidence, possible_attack_type: data.possible_attack_type, summary: data.summary },
+        new_value: {
+          confidence: data.confidence,
+          possible_attack_type: data.possible_attack_type,
+          summary: data.summary,
+        },
       });
       onTriggerToast(`AI Security Analysis generated for ${alert.id}`);
     } catch (err: any) {
-      console.error('Failed to generate AI analysis:', err);
-      // Local fallback analysis if server or network fails
-      const fallback: AISecurityAnalysis = {
-        summary: `High severity telemetry anomaly (${alert.event}) originating from ${alert.ip} targeting asset ${alert.asset}.`,
-        possible_attack_type: alert.attackVector || alert.event || 'Network Telemetry Anomaly',
-        evidence_explanation: `Observed payload snippet "${alert.payloadSnippet || 'Abnormal traffic burst'}" with ${alert.confidence}% detection confidence score.`,
-        recommended_investigation_steps: [
-          `Inspect network socket connections on target host ${alert.asset}.`,
-          `Examine authentication and access logs around event timestamp ${alert.timestamp}.`,
-          `Cross-reference source IP ${alert.ip} against internal threat intelligence database.`,
-          `Audit ingress firewall ACLs and WAF signatures.`
-        ],
-        recommended_containment_options: [
-          `Enforce rate-limiting or drop ACL rule for source IP ${alert.ip}.`,
-          `Quarantine target asset ${alert.asset} if lateral movement is suspected.`,
-          `Update WAF signature rule parameters.`
-        ],
-        confidence: (alert.confidence || 85) / 100
-      };
-      setAnalysis(fallback);
-      logAuditAction({
-        user: profile?.email || 'ANALYST',
-        action: 'AI_ANALYSIS_GENERATED',
-        entity: alert.id,
-        old_value: null,
-        new_value: { confidence: fallback.confidence, possible_attack_type: fallback.possible_attack_type, summary: fallback.summary },
-      });
-      onTriggerToast(`Local AI Security Analysis generated for ${alert.id}`);
+      setAnalysisError(
+        err?.message || 'Unable to generate AI analysis from /api/analyze-alert.'
+      );
     } finally {
       setIsGenerating(false);
     }
@@ -117,13 +282,22 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
     }
   };
 
+  const geoDisplay =
+    !alert.geoOrigin || alert.geoOrigin.toUpperCase() === 'UNKNOWN'
+      ? 'Unattributed (No GeoIP)'
+      : alert.geoOrigin;
+
   return (
     <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex justify-end animate-in fade-in duration-200">
-      <div className="bg-white w-full max-w-3xl h-full flex flex-col shadow-2xl border-l border-[#d4deda] overflow-hidden">
+      <div
+        role="dialog"
+        aria-label={`Alert detail view for ${alert.event}`}
+        className="bg-white w-full max-w-3xl h-full flex flex-col shadow-2xl border-l border-[#d4deda] overflow-hidden"
+      >
         {/* Header */}
         <div className="p-6 bg-[#334d4a] text-white flex justify-between items-start shrink-0">
           <div>
-            <div className="flex items-center gap-2.5 mb-2">
+            <div className="flex flex-wrap items-center gap-2 mb-2">
               <span className="font-mono-code text-[11px] bg-white/10 text-white/90 px-2.5 py-0.5 rounded-md font-bold tracking-wide">
                 {alert.id}
               </span>
@@ -143,18 +317,35 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
               >
                 {alert.status}
               </span>
+              <span className="text-[10px] font-mono-code bg-white/10 text-white/80 px-2 py-0.5 rounded">
+                v{currentVersion}
+              </span>
             </div>
-            <h2 className="font-display text-xl font-bold text-white tracking-tight">
+            <h2 className="font-display text-xl font-bold text-white tracking-tight m-0">
               {alert.event}
             </h2>
-            <p className="text-xs text-white/70 mt-1">
-              Target Asset: <span className="text-[#d49b28] font-semibold">{alert.asset}</span> | Source IP:{' '}
-              <span className="font-mono-code text-white">{alert.ip}</span>
+            <p className="text-xs text-white/75 mt-1 m-0">
+              Target Asset: <span className="text-[#d49b28] font-semibold">{alert.asset}</span> · Source:{' '}
+              <span className="font-mono-code text-white">
+                {alert.ip}
+                {alert.sourcePort != null ? `:${alert.sourcePort}` : ''}
+              </span>
+              {alert.destIp && (
+                <>
+                  {' '}
+                  →{' '}
+                  <span className="font-mono-code text-white">
+                    {alert.destIp}
+                    {alert.destinationPort != null ? `:${alert.destinationPort}` : ''}
+                  </span>
+                </>
+              )}
             </p>
           </div>
 
           <button
             onClick={onClose}
+            aria-label="Close detail drawer"
             className="text-white/70 hover:text-white bg-white/10 hover:bg-white/20 p-2 rounded-full border-none cursor-pointer transition-all"
           >
             <X className="w-5 h-5" />
@@ -162,186 +353,525 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
         </div>
 
         {/* Scrollable Drawer Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-[#e8eceb]/40">
-          {/* Telemetry Data Grid */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-5 bg-[#e8eceb]/40">
+          {detailContext?.warnings && detailContext.warnings.length > 0 && (
+            <div className="bg-[#fdf3e1] border border-[#f0cf8e] text-[#8a5d0b] px-4 py-2.5 rounded-xl text-xs font-medium">
+              {detailContext.warnings.join(' ')}
+            </div>
+          )}
+
+          {/* 1. Stored Network Endpoints, Rule & Attribution */}
           <div className="bg-white p-5 rounded-2xl border border-[#d4deda] shadow-xs">
-            <h3 className="text-xs font-extrabold text-[#334d4a] uppercase tracking-wider mb-4 flex items-center gap-2">
+            <h3 className="text-xs font-extrabold text-[#334d4a] uppercase tracking-wider mb-3 flex items-center gap-2 m-0">
               <Activity className="w-4 h-4 text-[#d49b28]" />
-              <span>Event Telemetry & Payload</span>
+              <span>Stored Telemetry & Attribution</span>
             </h3>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs mb-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs mt-3">
               <div>
-                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">Timestamp</span>
-                <span className="font-mono-code font-bold text-[#253835]">{alert.timestamp}</span>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Source IP / Port
+                </span>
+                <span className="font-mono-code font-bold text-[#253835]">
+                  {alert.ip}
+                  {alert.sourcePort != null ? `:${alert.sourcePort}` : ''}
+                </span>
               </div>
               <div>
-                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">Geo Origin</span>
-                <span className="font-bold text-[#253835]">{alert.geoOrigin || 'Frankfurt, DE'}</span>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Destination IP / Port
+                </span>
+                <span className="font-mono-code font-bold text-[#253835]">
+                  {alert.destIp
+                    ? `${alert.destIp}${alert.destinationPort != null ? `:${alert.destinationPort}` : ''}`
+                    : 'Not recorded'}
+                </span>
               </div>
               <div>
-                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">Vector</span>
-                <span className="font-semibold text-[#334d4a]">{alert.attackVector || 'Network Spike'}</span>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Protocol / Collector
+                </span>
+                <span className="font-semibold text-[#334d4a]">
+                  {alert.protocol || 'N/A'} · {alert.source || 'Unknown source'}
+                </span>
               </div>
               <div>
-                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">Rule Confidence</span>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Confidence Score
+                </span>
                 <span className="font-extrabold text-[#d49b28]">{alert.confidence}%</span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Attack Vector
+                </span>
+                <span className="font-semibold text-[#334d4a]">
+                  {alert.attackVector || 'Not specified'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Geo Attribution
+                </span>
+                <span className="font-semibold text-[#253835]">{geoDisplay}</span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  CVE Reference
+                </span>
+                <span className="font-mono-code font-semibold text-[#334d4a]">
+                  {alert.cveId || 'None'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Last Reviewed By
+                </span>
+                <span className="font-semibold text-[#253835] break-all">
+                  {alert.reviewedBy || 'Unreviewed'}
+                </span>
               </div>
             </div>
 
-            {/* Payload Snippet */}
-            {alert.payloadSnippet && (
-              <div className="bg-[#253835] text-[#86efac] p-3.5 rounded-xl font-mono-code text-[11px] overflow-x-auto border border-[#334d4a]">
-                <span className="text-[10px] text-white/50 block font-sans mb-1 font-bold uppercase">
-                  Raw Payload Snippet:
+            {/* Timestamps Bar */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[11px] mt-4 pt-3 border-t border-[#edf2f0]">
+              <div>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase flex items-center gap-1">
+                  <Clock className="w-3 h-3" /> Event Time
                 </span>
-                {alert.payloadSnippet}
+                <span className="font-mono-code text-[#253835]">{alert.timestamp}</span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Detected At
+                </span>
+                <span className="font-mono-code text-[#253835]">
+                  {alert.detectedAt || alert.timestamp}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Created At
+                </span>
+                <span className="font-mono-code text-[#253835]">
+                  {alert.createdAt || 'Not recorded'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                  Updated At
+                </span>
+                <span className="font-mono-code text-[#253835]">
+                  {alert.updatedAt || 'Not modified'}
+                </span>
+              </div>
+            </div>
+
+            {/* Stored Payload & Raw Evidence */}
+            <div className="mt-4 space-y-2.5">
+              <div className="bg-[#253835] text-[#86efac] p-3.5 rounded-xl font-mono-code text-[11px] overflow-x-auto border border-[#334d4a]">
+                <span className="text-[10px] text-white/60 block font-sans mb-1 font-bold uppercase">
+                  Stored Payload / Evidence Snippet
+                </span>
+                {alert.payloadSnippet || 'No payload snippet stored'}
+              </div>
+
+              {alert.rawEvent && (
+                <details className="bg-[#f8faf9] border border-[#d4deda] rounded-xl p-3 text-xs">
+                  <summary className="font-bold text-[#334d4a] cursor-pointer">
+                    Raw Stored Event JSON
+                  </summary>
+                  <pre className="mt-2 text-[11px] font-mono-code text-[#253835] overflow-x-auto m-0">
+                    {JSON.stringify(alert.rawEvent, null, 2)}
+                  </pre>
+                </details>
+              )}
+            </div>
+          </div>
+
+          {/* 2. Detection Rule & Incident Relationship */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="bg-white p-4 rounded-2xl border border-[#d4deda] shadow-xs">
+              <h3 className="text-xs font-extrabold text-[#334d4a] uppercase tracking-wider mb-2 flex items-center gap-1.5 m-0">
+                <Shield className="w-4 h-4 text-[#d49b28]" />
+                <span>Detection Rule</span>
+              </h3>
+              {detailContext?.errors.rule ? (
+                <p className="text-xs text-[#a61b1b] m-0">{detailContext.errors.rule}</p>
+              ) : alert.ruleId || alert.ruleName || detailContext?.matchedRule ? (
+                <div className="space-y-1 text-xs">
+                  <p className="font-bold text-[#253835] m-0">
+                    {detailContext?.matchedRule?.name || alert.ruleName || 'Matched Signature'}
+                  </p>
+                  {alert.ruleId && (
+                    <p className="font-mono-code text-[11px] text-[#6c8582] m-0">
+                      Rule ID: {alert.ruleId}
+                    </p>
+                  )}
+                  {detailContext?.matchedRule && (
+                    <p className="font-mono-code text-[11px] text-[#334d4a] m-0">
+                      Action: {detailContext.matchedRule.action} · Status:{' '}
+                      {detailContext.matchedRule.status}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-[#6c8582] m-0">
+                  No rule identifier recorded on this alert.
+                </p>
+              )}
+            </div>
+
+            <div className="bg-white p-4 rounded-2xl border border-[#d4deda] shadow-xs">
+              <h3 className="text-xs font-extrabold text-[#334d4a] uppercase tracking-wider mb-2 flex items-center gap-1.5 m-0">
+                <Link2 className="w-4 h-4 text-[#d49b28]" />
+                <span>Incident Relationship</span>
+              </h3>
+              {contextLoading && !detailContext ? (
+                <p className="text-xs text-[#6c8582] m-0">Checking linked incidents...</p>
+              ) : detailContext?.errors.incident ? (
+                <p className="text-xs text-[#a61b1b] m-0">{detailContext.errors.incident}</p>
+              ) : detailContext?.relatedIncident ? (
+                <div className="space-y-1 text-xs">
+                  <p className="font-bold text-[#253835] m-0">
+                    {detailContext.relatedIncident.title}
+                  </p>
+                  <p className="font-mono-code text-[11px] text-[#6c8582] m-0">
+                    ID: {detailContext.relatedIncident.id} · Status:{' '}
+                    {detailContext.relatedIncident.status} · Severity:{' '}
+                    {detailContext.relatedIncident.severity}
+                  </p>
+                </div>
+              ) : (
+                <p className="text-xs text-[#6c8582] m-0">
+                  No persisted incident is linked to this alert.
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* 3. Status Transition Controls (DB-enforced & Optimistic Concurrency) */}
+          <div className="bg-white p-5 rounded-2xl border border-[#d4deda] shadow-xs">
+            <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
+              <h3 className="text-xs font-extrabold text-[#334d4a] uppercase tracking-wider flex items-center gap-1.5 m-0">
+                <CheckCircle2 className="w-4 h-4 text-[#2d9d78]" />
+                <span>Alert Workflow Transition</span>
+              </h3>
+              <span className="text-[11px] font-mono-code text-[#6c8582]">
+                Current: <b>{alert.status}</b> · Version: <b>v{currentVersion}</b>
+              </span>
+            </div>
+
+            {!permissions.canTriageAlerts ? (
+              <div className="flex items-center gap-2 bg-[#f8faf9] border border-[#d4deda] text-[#6c8582] px-3.5 py-2.5 rounded-xl text-xs">
+                <Lock className="w-4 h-4 shrink-0" />
+                <span>
+                  Read-only role (<b>{role}</b>) cannot modify alert state or persist transitions.
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <input
+                  type="text"
+                  value={transitionReason}
+                  onChange={(e) => setTransitionReason(e.target.value)}
+                  placeholder="Optional transition justification (persisted to status history)..."
+                  className="w-full px-3.5 py-2 rounded-xl border border-[#d4deda] text-xs text-[#253835] bg-[#f8faf9] focus:outline-none focus:border-[#334d4a]"
+                />
+                <div className="flex flex-wrap gap-2">
+                  {allowedNextStatuses.map((nextStatus) => (
+                    <button
+                      key={nextStatus}
+                      disabled={isTransitioning}
+                      onClick={() => void handleTransitionClick(nextStatus)}
+                      className={`px-4 py-2 rounded-full text-xs font-bold cursor-pointer transition-colors disabled:opacity-50 ${TRANSITION_STYLES[nextStatus]}`}
+                    >
+                      {isTransitioning ? 'Persisting...' : TRANSITION_LABELS[nextStatus]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {transitionError && (
+              <div
+                role="alert"
+                className="mt-3 bg-[#fde8e8] border border-[#f8b4b4] text-[#a61b1b] px-3.5 py-2.5 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2"
+              >
+                <span className="font-semibold">{transitionError}</span>
+                {isConflictError && onReloadAlerts && (
+                  <button
+                    onClick={() => {
+                      onReloadAlerts();
+                      void loadContext();
+                    }}
+                    className="px-3 py-1 rounded-full bg-[#a61b1b] text-white text-[11px] font-bold border-none cursor-pointer flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3 h-3" /> Reload Latest
+                  </button>
+                )}
               </div>
             )}
           </div>
 
-          {/* AI Security Analysis Section */}
-          <div className="bg-white rounded-2xl border border-[#d4deda] p-6 shadow-sm relative overflow-hidden">
-            <div className="flex flex-wrap justify-between items-center gap-3 border-b border-[#edf2f0] pb-4 mb-5">
-              <div className="flex items-center gap-2.5">
+          {/* 4. Related Network Events */}
+          <div className="bg-white p-5 rounded-2xl border border-[#d4deda] shadow-xs">
+            <h3 className="text-xs font-extrabold text-[#334d4a] uppercase tracking-wider mb-3 flex items-center gap-1.5 m-0">
+              <Network className="w-4 h-4 text-[#d49b28]" />
+              <span>Related Network Events ({detailContext?.relatedEvents.length ?? 0})</span>
+            </h3>
+            {contextLoading && !detailContext ? (
+              <p className="text-xs text-[#6c8582] m-0">Querying related network events...</p>
+            ) : detailContext?.errors.events ? (
+              <p className="text-xs text-[#a61b1b] m-0">{detailContext.errors.events}</p>
+            ) : !detailContext || detailContext.relatedEvents.length === 0 ? (
+              <p className="text-xs text-[#6c8582] m-0">
+                No correlated rows in <code>public.network_events</code> for {alert.ip}.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-[11px] border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#d4deda] text-[#6c8582] text-left">
+                      <th className="py-1.5 pr-2">TIME</th>
+                      <th className="py-1.5 pr-2">TYPE</th>
+                      <th className="py-1.5 pr-2">ENDPOINT FLOW</th>
+                      <th className="py-1.5 text-right">BYTES / PKTS</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detailContext.relatedEvents.map((ev) => (
+                      <tr key={ev.id} className="border-b border-[#edf2f0]">
+                        <td className="py-1.5 pr-2 font-mono-code text-[#6c8582]">
+                          {ev.timestamp}
+                        </td>
+                        <td className="py-1.5 pr-2 font-bold text-[#334d4a]">
+                          {ev.event_type || ev.protocol || 'event'}
+                        </td>
+                        <td className="py-1.5 pr-2 font-mono-code text-[#253835]">
+                          {ev.source_ip || 'N/A'} → {ev.destination_ip || 'N/A'}
+                        </td>
+                        <td className="py-1.5 text-right font-mono-code text-[#253835]">
+                          {(ev.bytes_in || 0) + (ev.bytes_out || 0)}B /{' '}
+                          {(ev.packets_in || 0) + (ev.packets_out || 0)}p
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* 5. Investigation Notes */}
+          <div className="bg-white p-5 rounded-2xl border border-[#d4deda] shadow-xs">
+            <h3 className="text-xs font-extrabold text-[#334d4a] uppercase tracking-wider mb-3 flex items-center gap-1.5 m-0">
+              <MessageSquare className="w-4 h-4 text-[#d49b28]" />
+              <span>Investigation Notes ({detailContext?.notes.length ?? 0})</span>
+            </h3>
+
+            <form onSubmit={handleSaveNote} className="space-y-2 mb-4">
+              <textarea
+                rows={2}
+                value={noteInput}
+                disabled={!permissions.canTriageAlerts || isSavingNote}
+                onChange={(e) => setNoteInput(e.target.value)}
+                placeholder={
+                  permissions.canTriageAlerts
+                    ? 'Record verified investigation findings (persisted with analyst identity)...'
+                    : 'Read-only role cannot add investigation notes.'
+                }
+                className="w-full px-3.5 py-2 rounded-xl border border-[#d4deda] text-xs text-[#253835] bg-[#f8faf9] focus:outline-none focus:border-[#334d4a]"
+              />
+              <div className="flex justify-between items-center gap-2">
+                {noteError ? (
+                  <span className="text-xs font-semibold text-[#a61b1b]">{noteError}</span>
+                ) : (
+                  <span className="text-[11px] text-[#6c8582]">
+                    Attributed as {profile?.email || role}
+                  </span>
+                )}
+                <button
+                  type="submit"
+                  disabled={!permissions.canTriageAlerts || isSavingNote}
+                  className="px-4 py-1.5 rounded-full bg-[#334d4a] hover:bg-[#253835] text-white text-xs font-bold border-none cursor-pointer disabled:opacity-50"
+                >
+                  {isSavingNote ? 'Saving Note...' : 'Save Investigation Note'}
+                </button>
+              </div>
+            </form>
+
+            {detailContext?.errors.notes ? (
+              <p className="text-xs text-[#a61b1b] m-0">{detailContext.errors.notes}</p>
+            ) : !detailContext || detailContext.notes.length === 0 ? (
+              <p className="text-xs text-[#6c8582] m-0">No investigation notes recorded yet.</p>
+            ) : (
+              <div className="space-y-2">
+                {detailContext.notes.map((n) => (
+                  <div
+                    key={n.id}
+                    className="p-3 rounded-xl bg-[#f8faf9] border border-[#edf2f0] text-xs"
+                  >
+                    <div className="flex justify-between items-center gap-2 text-[10px] text-[#6c8582] mb-1">
+                      <span className="font-bold text-[#334d4a]">
+                        {n.author_name || n.author_email}{' '}
+                        {n.author_role ? `(${n.author_role})` : ''}
+                      </span>
+                      <span className="font-mono-code">{n.created_at}</span>
+                    </div>
+                    <p className="text-[#253835] m-0 whitespace-pre-wrap">{n.note}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 6. Status History Timeline */}
+          <div className="bg-white p-5 rounded-2xl border border-[#d4deda] shadow-xs">
+            <h3 className="text-xs font-extrabold text-[#334d4a] uppercase tracking-wider mb-3 flex items-center gap-1.5 m-0">
+              <History className="w-4 h-4 text-[#d49b28]" />
+              <span>Status History ({detailContext?.history.length ?? 0})</span>
+            </h3>
+            {detailContext?.errors.history ? (
+              <p className="text-xs text-[#a61b1b] m-0">{detailContext.errors.history}</p>
+            ) : !detailContext || detailContext.history.length === 0 ? (
+              <p className="text-xs text-[#6c8582] m-0">No status transitions recorded yet.</p>
+            ) : (
+              <div className="space-y-2">
+                {detailContext.history.map((h) => (
+                  <div
+                    key={h.id}
+                    className="p-3 rounded-xl bg-[#f8faf9] border border-[#edf2f0] text-xs flex flex-wrap justify-between gap-2"
+                  >
+                    <div>
+                      <span className="font-bold text-[#253835]">
+                        {h.previous_status} → {h.new_status}
+                      </span>{' '}
+                      <span className="font-mono-code text-[10px] text-[#6c8582]">
+                        (v{h.version_after})
+                      </span>
+                      {h.reason && (
+                        <p className="text-[#6c8582] mt-0.5 mb-0 text-[11px]">{h.reason}</p>
+                      )}
+                    </div>
+                    <div className="text-right text-[10px] text-[#6c8582]">
+                      <div className="font-semibold text-[#334d4a]">
+                        {h.changed_by_name || h.changed_by}
+                      </div>
+                      <div className="font-mono-code">{h.created_at}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 7. Optional Analyst-Triggered AI Security Analysis */}
+          <div className="bg-white rounded-2xl border border-[#d4deda] p-5 shadow-xs">
+            <div className="flex flex-wrap justify-between items-center gap-3 border-b border-[#edf2f0] pb-3 mb-4">
+              <div className="flex items-center gap-2">
                 <div className="p-2 bg-[#334d4a] text-[#d49b28] rounded-xl">
-                  <Sparkles className="w-5 h-5" />
+                  <Sparkles className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="font-display font-extrabold text-base text-[#253835] m-0">
-                    AI Security Analysis
+                  <h3 className="font-display font-extrabold text-sm text-[#253835] m-0">
+                    Advisory AI Triage Brief
                   </h3>
-                  <p className="text-xs text-[#6c8582] m-0">
-                    Analyst-triggered threat intelligence & containment guidance powered by Gemini
+                  <p className="text-[11px] text-[#6c8582] m-0">
+                    Analyst-triggered correlation brief via /api/analyze-alert
                   </p>
                 </div>
               </div>
 
-              {/* Generate Analysis Button (Analyst Triggered to Control API Usage) */}
               <button
                 onClick={handleGenerateAnalysis}
-                disabled={isGenerating}
-                className="bg-[#334d4a] hover:bg-[#253835] text-white px-5 py-2.5 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-2 transition-all shadow-sm hover:shadow disabled:opacity-50"
+                disabled={isGenerating || !permissions.canTriggerAIAnalysis}
+                className="bg-[#334d4a] hover:bg-[#253835] text-white px-4 py-2 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
               >
                 {isGenerating ? (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin text-[#d49b28]" />
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#d49b28]" />
                     <span>Analyzing...</span>
                   </>
                 ) : (
                   <>
-                    <Sparkles className="w-4 h-4 text-[#d49b28]" />
-                    <span>{analysis ? 'Re-generate Analysis' : '[Generate Analysis]'}</span>
+                    <Sparkles className="w-3.5 h-3.5 text-[#d49b28]" />
+                    <span>{analysis ? 'Re-run Analysis' : 'Generate Advisory Brief'}</span>
                   </>
                 )}
               </button>
             </div>
 
-            {/* Content Area */}
-            {!analysis && !isGenerating && (
-              <div className="text-center py-8 bg-[#f8faf9] rounded-xl border border-dashed border-[#c2d1cc]">
-                <Sparkles className="w-8 h-8 text-[#9cb1ae] mx-auto mb-2 opacity-60" />
-                <p className="text-xs font-bold text-[#334d4a] m-0">No AI Security Analysis Generated Yet</p>
-                <p className="text-[11px] text-[#6c8582] mt-1 max-w-md mx-auto">
-                  To conserve API usage, AI analysis is analyst-triggered. Click the{' '}
-                  <span className="font-bold text-[#334d4a]">[Generate Analysis]</span> button above to trigger Gemini SOC Copilot analysis for this alert.
-                </p>
-              </div>
-            )}
-
-            {isGenerating && (
-              <div className="text-center py-10">
-                <Loader2 className="w-8 h-8 text-[#d49b28] animate-spin mx-auto mb-3" />
-                <p className="text-xs font-extrabold text-[#253835]">Gemini SOC Copilot is Analyzing Telemetry...</p>
-                <p className="text-[11px] text-[#6c8582]">
-                  Correlating attack vectors, payload evidence, and containment steps.
-                </p>
+            {analysisError && (
+              <div className="bg-[#fde8e8] border border-[#f8b4b4] text-[#a61b1b] p-3 rounded-xl text-xs mb-3 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{analysisError}</span>
               </div>
             )}
 
             {analysis && !isGenerating && (
-              <div className="space-y-5 animate-in fade-in">
-                {/* 1. Summary */}
-                <div className="bg-[#f0f5f3] p-4 rounded-xl border border-[#d4deda]">
-                  <span className="text-[10px] font-extrabold text-[#334d4a] uppercase tracking-wider block mb-1">
-                    1. Summary
-                  </span>
-                  <p className="text-xs leading-relaxed text-[#253835] font-semibold m-0">
-                    {analysis.summary}
-                  </p>
+              <div className="space-y-3 text-xs">
+                <div className="bg-[#f0f5f3] p-3.5 rounded-xl border border-[#d4deda]">
+                  <p className="font-semibold text-[#253835] m-0">{analysis.summary}</p>
                 </div>
-
-                {/* 2. Possible Attack & 4. Confidence */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="bg-[#white] p-4 rounded-xl border border-[#d4deda]">
-                    <span className="text-[10px] font-extrabold text-[#6c8582] uppercase tracking-wider block mb-1">
-                      2. Possible Attack
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="p-3 rounded-xl border border-[#d4deda]">
+                    <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                      Classification (Advisory)
                     </span>
-                    <span className="text-sm font-extrabold text-[#d94b4b] bg-[#fde8e8] px-3 py-1 rounded-lg inline-block border border-[#f8b4b4]">
-                      {analysis.possible_attack_type}
-                    </span>
+                    <span className="font-bold text-[#d94b4b]">{analysis.possible_attack_type}</span>
                   </div>
-
-                  <div className="bg-[#white] p-4 rounded-xl border border-[#d4deda]">
-                    <span className="text-[10px] font-extrabold text-[#6c8582] uppercase tracking-wider block mb-1">
-                      4. Confidence
+                  <div className="p-3 rounded-xl border border-[#d4deda]">
+                    <span className="text-[10px] font-bold text-[#6c8582] uppercase block">
+                      Evidence Explanation
                     </span>
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-extrabold text-[#334d4a]">
-                        {Math.round(analysis.confidence * 100)}% Confidence
-                      </span>
-                      <span className="text-[10px] font-extrabold bg-[#e8f5e9] text-[#2d9d78] px-2 py-0.5 rounded-full border border-[#a5d6a7]">
-                        VERIFIED BY GEMINI
-                      </span>
+                    <span className="text-[#334d4a]">{analysis.evidence_explanation}</span>
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl border border-[#d4deda]">
+                  <span className="text-[10px] font-bold text-[#334d4a] uppercase flex items-center gap-1 mb-1">
+                    <ListChecks className="w-3.5 h-3.5 text-[#d49b28]" /> Recommended Steps
+                  </span>
+                  <ul className="pl-4 m-0 space-y-1 text-[#253835]">
+                    {analysis.recommended_investigation_steps.map((s, idx) => (
+                      <li key={idx}>{s}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="bg-[#fdf3e1] p-3 rounded-xl border border-[#f6d79b]">
+                  <span className="text-[10px] font-bold text-[#b8821a] uppercase flex items-center gap-1 mb-1">
+                    <ShieldAlert className="w-3.5 h-3.5" /> Containment Options
+                  </span>
+                  <ul className="pl-4 m-0 space-y-1 text-[#253835]">
+                    {analysis.recommended_containment_options.map((c, idx) => (
+                      <li key={idx}>{c}</li>
+                    ))}
+                  </ul>
+                </div>
+                {analysis.similar_cases && analysis.similar_cases.length > 0 && (
+                  <div className="p-3 rounded-xl border border-[#d4deda] bg-[#f8faf9]">
+                    <span className="text-[10px] font-bold text-[#334d4a] uppercase block mb-1.5">
+                      Similar Historical Cases (pgvector RAG)
+                    </span>
+                    <div className="space-y-1.5">
+                      {analysis.similar_cases.map((sc) => (
+                        <div key={sc.id} className="text-[11px] border-l-2 border-[#d49b28] pl-2">
+                          <span className="font-bold text-[#253835]">{sc.title}</span>{' '}
+                          <span className="font-mono-code text-[10px] text-[#6c8582]">
+                            ({Math.round(sc.similarity * 100)}% match)
+                          </span>
+                          <p className="text-[#6c8582] m-0">{sc.content}</p>
+                        </div>
+                      ))}
                     </div>
                   </div>
-                </div>
-
-                {/* 3. Evidence */}
-                <div className="bg-white p-4 rounded-xl border border-[#d4deda]">
-                  <span className="text-[10px] font-extrabold text-[#6c8582] uppercase tracking-wider block mb-1">
-                    3. Evidence Explanation
-                  </span>
-                  <p className="text-xs leading-relaxed text-[#334d4a] font-medium m-0">
-                    {analysis.evidence_explanation}
-                  </p>
-                </div>
-
-                {/* 5. Investigation Steps */}
-                <div className="bg-white p-4 rounded-xl border border-[#d4deda]">
-                  <span className="text-[10px] font-extrabold text-[#334d4a] uppercase tracking-wider block mb-2 flex items-center gap-1.5">
-                    <ListChecks className="w-4 h-4 text-[#d49b28]" />
-                    5. Recommended Investigation Steps
-                  </span>
-                  <ul className="space-y-1.5 pl-5 m-0 text-xs text-[#253835]">
-                    {analysis.recommended_investigation_steps.map((step, idx) => (
-                      <li key={idx} className="leading-relaxed">
-                        {step}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                {/* 6. Recommended Containment */}
-                <div className="bg-[#fdf3e1] p-4 rounded-xl border border-[#f6d79b]">
-                  <span className="text-[10px] font-extrabold text-[#b8821a] uppercase tracking-wider block mb-2 flex items-center gap-1.5">
-                    <ShieldAlert className="w-4 h-4 text-[#b8821a]" />
-                    6. Recommended Containment Options
-                  </span>
-                  <ul className="space-y-1.5 pl-5 m-0 text-xs text-[#253835] font-medium">
-                    {analysis.recommended_containment_options.map((option, idx) => (
-                      <li key={idx} className="leading-relaxed">
-                        {option}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
+                )}
               </div>
             )}
           </div>
         </div>
 
-        {/* Footer Actions */}
+        {/* Footer */}
         <div className="p-4 bg-white border-t border-[#d4deda] flex justify-between items-center shrink-0">
           <button
             onClick={onClose}
@@ -349,28 +879,9 @@ export const AlertDetailDrawer: React.FC<AlertDetailDrawerProps> = ({
           >
             Close Detail Drawer
           </button>
-
-          <button
-            onClick={() => {
-              onReviewAlert(alert.id);
-              logAuditAction({
-                user: profile?.email || 'ANALYST',
-                action: 'ALERT_ACKNOWLEDGED',
-                entity: alert.id,
-                old_value: { status: alert.status },
-                new_value: { status: 'CONFIRMED' },
-              });
-              onTriggerToast(`Alert ${alert.id} status updated to CONFIRMED`);
-            }}
-            className={`px-6 py-2.5 rounded-full font-bold text-xs border-none cursor-pointer flex items-center gap-2 transition-all ${
-              alert.status === 'CONFIRMED' || alert.status === 'MITIGATED'
-                ? 'bg-[#2d9d78] text-white'
-                : 'bg-[#d49b28] hover:bg-[#b8821a] text-white'
-            }`}
-          >
-            <CheckCircle2 className="w-4 h-4" />
-            <span>{alert.status === 'CONFIRMED' || alert.status === 'MITIGATED' ? 'Already Mitigated' : 'Confirm & Mitigate Alert'}</span>
-          </button>
+          <span className="text-[11px] font-mono-code text-[#6c8582]">
+            {alert.reviewedBy ? `Last actor: ${alert.reviewedBy}` : 'Awaiting analyst review'}
+          </span>
         </div>
       </div>
     </div>

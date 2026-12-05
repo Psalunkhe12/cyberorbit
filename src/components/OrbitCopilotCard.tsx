@@ -36,7 +36,7 @@ export const OrbitCopilotCard: React.FC<OrbitCopilotCardProps> = ({
   ];
 
   return (
-    <div className="bg-white rounded-[32px] p-6 border border-[#d4deda] shadow-sm flex flex-col justify-between h-full min-h-[360px]">
+    <div className="bg-white rounded-2xl p-6 border border-[#d4deda] shadow-xs flex flex-col justify-between h-full min-h-[360px]">
       <div>
         <div className="flex justify-between items-center mb-4">
           <div>

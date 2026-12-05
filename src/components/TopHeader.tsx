@@ -1,7 +1,8 @@
 import React from 'react';
-import { Search, Radio, ChevronDown, Play, UserCheck, ShieldCheck, User } from 'lucide-react';
+import { Search, Radio, ChevronDown, Play, UserCheck } from 'lucide-react';
 import { NavigationTab } from '../types';
 import { useAuth } from '../context/AuthContext';
+import { RealtimeConnectionState } from '../lib/realtimeStream';
 
 interface TopHeaderProps {
   activeTab: NavigationTab;
@@ -9,6 +10,8 @@ interface TopHeaderProps {
   onSearchChange: (q: string) => void;
   onRunSimulation: () => void;
   isSimulating: boolean;
+  connectionState?: RealtimeConnectionState;
+  isStale?: boolean;
 }
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
@@ -17,6 +20,8 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onSearchChange,
   onRunSimulation,
   isSimulating,
+  connectionState = 'connected',
+  isStale = false,
 }) => {
   const { profile, role, setIsLoginModalOpen, setIsProfileModalOpen, user } = useAuth();
 
@@ -87,8 +92,30 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 
         {/* Live System Indicator */}
         <div className="bg-white px-3.5 py-2 rounded-full text-xs font-bold text-[#253835] shadow-xs flex items-center gap-2 border border-[#d4deda]/60 select-none">
-          <span className="w-2 h-2 rounded-full bg-[#2d9d78] pulse-glow" />
-          <span className="tracking-wide uppercase text-[10px]">ALL SYSTEMS LIVE</span>
+          <span
+            className={`w-2 h-2 rounded-full ${
+              connectionState === 'connected' && !isStale
+                ? 'bg-[#2d9d78] pulse-glow'
+                : connectionState === 'loading'
+                ? 'bg-[#1976d2] animate-pulse'
+                : connectionState === 'error'
+                ? 'bg-[#d94b4b]'
+                : 'bg-[#d49b28] animate-pulse'
+            }`}
+          />
+          <span className="tracking-wide uppercase text-[10px]">
+            {connectionState === 'connected' && !isStale
+              ? 'REALTIME CONNECTED'
+              : connectionState === 'loading'
+              ? 'SYNCING...'
+              : connectionState === 'reconnecting'
+              ? 'RECONNECTING...'
+              : connectionState === 'offline'
+              ? 'DATABASE OFFLINE'
+              : connectionState === 'error'
+              ? 'SYNC ERROR'
+              : 'STALE TELEMETRY'}
+          </span>
         </div>
 
         {/* Profile / Auth Button */}
